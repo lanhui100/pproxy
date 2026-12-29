@@ -1,1 +1,0 @@
-ADMIN="Authorization: Bearer pony_admin_0000000000000000000000006f2951b1"
