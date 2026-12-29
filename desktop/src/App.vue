@@ -6,6 +6,7 @@ import { Gauge, Settings } from '@lucide/vue'
 
 import ToastHost from '@/components/common/ToastHost.vue'
 import TitleBar from '@/components/common/TitleBar.vue'
+import { ScrollArea } from '@/components/ui/scroll-area'
 import { checkForUpdate, updateAvailable } from '@/composables/useUpdater'
 import { isConfigured, refreshAppConfigured } from '@/composables/useAppConfig'
 import { isTauri } from '@/lib/config'
@@ -77,13 +78,18 @@ onMounted(async () => {
           />
         </RouterLink>
       </nav>
-      <main
-        class="flex-1 overflow-auto"
-        :class="isConfigured ? 'p-6 lg:p-8' : 'p-0 flex items-center justify-center'"
-      >
-        <div :class="isConfigured ? 'mx-auto max-w-4xl' : 'w-full h-full flex flex-col justify-center'">
-          <RouterView />
-        </div>
+      <main class="flex-1 min-h-0 overflow-hidden">
+        <ScrollArea class="h-full w-full">
+          <div
+            :class="
+              isConfigured
+                ? 'mx-auto max-w-4xl px-6 py-4 lg:px-8 lg:py-5'
+                : 'w-full min-h-[calc(100vh-2.25rem)] flex flex-col justify-center'
+            "
+          >
+            <RouterView />
+          </div>
+        </ScrollArea>
       </main>
     </div>
   </div>
