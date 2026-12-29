@@ -409,3 +409,15 @@ describe('tunnelSelfCheck（dev 分支）', () => {
     expect(c.gates.length).toBe(2)
   })
 })
+
+// ---- autostart 偏好（默认 true，支持写入并回读） ----
+describe('autostart 偏好（dev 分支）', () => {
+  it('缺省开启，且关闭/重新开启可持久化回读', async () => {
+    const mod = await loadConfig()
+    expect(await mod.loadAutostartEnabled()).toBe(true)
+    expect(await mod.saveAutostartEnabled(false)).toBe(false)
+    expect(await mod.loadAutostartEnabled()).toBe(false)
+    expect(await mod.saveAutostartEnabled(true)).toBe(true)
+    expect(await mod.loadAutostartEnabled()).toBe(true)
+  })
+})

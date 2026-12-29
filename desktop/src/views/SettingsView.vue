@@ -39,9 +39,11 @@ import {
   importConnectCode,
   isTauri,
   loadAutoProxyConfig,
+  loadAutostartEnabled,
   loadTunnelConfig,
   parseGateInput,
   saveAutoProxyConfig,
+  saveAutostartEnabled,
   saveTunnelToken,
 } from '@/lib/config'
 import { setAppConfigured } from '@/composables/useAppConfig'
@@ -428,8 +430,33 @@ async function doImportSync(): Promise<void> {
 }
 
 // 启动偏好
+const autoStartEnabled = ref(true)
+const autoStartSaving = ref(false)
 const autoProxyEnabled = ref(true)
 const autoProxySaving = ref(false)
+
+async function refreshAutoStart(): Promise<void> {
+  try {
+    autoStartEnabled.value = await loadAutostartEnabled()
+  } catch {
+    autoStartEnabled.value = true
+  }
+}
+
+async function handleAutoStartToggle(val: boolean): Promise<void> {
+  const previous = autoStartEnabled.value
+  autoStartEnabled.value = val
+  autoStartSaving.value = true
+  try {
+    await saveAutostartEnabled(val)
+    toast.success(val ? '已开启开机自动启动应用' : '已关闭开机自动启动应用')
+  } catch (e: any) {
+    autoStartEnabled.value = previous
+    toast.error('保存失败', typeof e === 'string' ? e : e?.message)
+  } finally {
+    autoStartSaving.value = false
+  }
+}
 
 async function refreshAutoProxy(): Promise<void> {
   try {
@@ -446,7 +473,7 @@ async function handleAutoProxyToggle(val: boolean): Promise<void> {
   autoProxySaving.value = true
   try {
     await saveAutoProxyConfig({ auto_proxy: val })
-    toast.success(val ? '已开启启动自动代理' : '已关闭启动自动代理')
+    toast.success(val ? '已开启启动时自动开启代理' : '已关闭启动时自动开启代理')
   } catch (e: any) {
     autoProxyEnabled.value = previous
     toast.error('保存失败', typeof e === 'string' ? e : e?.message)
@@ -672,6 +699,7 @@ onMounted(async () => {
   void initCurrentVersion()
   void refreshTunnel()
   void refreshWhitelist()
+  void refreshAutoStart()
   void refreshAutoProxy()
   void refreshLanAccess()
 
@@ -1165,15 +1193,29 @@ onMounted(async () => {
         <p class="text-xs text-muted-foreground mt-0.5">管理应用启动时的默认网络行为</p>
       </div>
 
-      <div class="rounded-xl bg-muted/60 dark:bg-muted/25 border border-border/20 p-4">
+      <div class="rounded-xl bg-muted/60 dark:bg-muted/25 border border-border/20 p-4 space-y-4">
         <div class="flex items-center justify-between gap-4">
+          <label for="auto-start-switch" class="space-y-0.5 cursor-pointer">
+            <div class="text-xs font-medium text-foreground">开机自动启动应用</div>
+            <div class="text-[11px] text-muted-foreground">登录 Windows 后自动在托盘启动，不弹窗打扰</div>
+          </label>
+          <Switch
+            id="auto-start-switch"
+            aria-label="开机自动启动应用"
+            :model-value="autoStartEnabled"
+            @update:model-value="handleAutoStartToggle"
+            :disabled="autoStartSaving"
+          />
+        </div>
+
+        <div class="border-t border-border/20 pt-4 flex items-center justify-between gap-4">
           <label for="auto-proxy-switch" class="space-y-0.5 cursor-pointer">
-            <div class="text-xs font-medium text-foreground">开机自动开启代理</div>
-            <div class="text-[11px] text-muted-foreground">软件启动时自动接管系统代理</div>
+            <div class="text-xs font-medium text-foreground">启动时自动开启代理</div>
+            <div class="text-[11px] text-muted-foreground">软件启动后自动接管系统代理</div>
           </label>
           <Switch
             id="auto-proxy-switch"
-            aria-label="开机自动开启代理"
+            aria-label="启动时自动开启代理"
             :model-value="autoProxyEnabled"
             @update:model-value="handleAutoProxyToggle"
             :disabled="autoProxySaving"

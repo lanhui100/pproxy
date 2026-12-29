@@ -45,4 +45,6 @@
   ; "${PRODUCTNAME}.lnk").
   !insertmacro _PPROXY_REMOVE_LEGACY_LNK "$DESKTOP\pony-desktop.lnk"
   !insertmacro _PPROXY_REMOVE_LEGACY_LNK "$SMPROGRAMS\pony-desktop.lnk"
+  ; 卸载时一并清理当前用户开机自启注册表项，避免残留无效启动项
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Pony Proxy"
 !macroend

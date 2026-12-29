@@ -351,8 +351,9 @@ export function provisionReadiness(c: TunnelConfig): 'ready' | 'need_token' | 'c
   return 'ready'
 }
 
-// ---- auto_proxy 偏好配置：默认 true（启动即开启智能模式代理） ----
+// ---- 启动偏好配置：开机自启与启动自动代理均默认 true ----
 export interface AutoProxyConfig {
+  auto_start?: boolean
   auto_proxy?: boolean
   dont_ask?: boolean
   proxy_mode?: 'whitelist' | 'global'
@@ -378,4 +379,24 @@ export async function saveAutoProxyConfig(patch: AutoProxyConfig): Promise<void>
     const cur = await loadAutoProxyConfig()
     localStorage.setItem('pony-app-config', JSON.stringify({ ...cur, ...patch }))
   }
+}
+
+export async function loadAutostartEnabled(): Promise<boolean> {
+  if (isTauri()) {
+    try {
+      return await invoke<boolean>('app_autostart_get')
+    } catch {
+      return true
+    }
+  }
+  const cur = await loadAutoProxyConfig()
+  return cur.auto_start !== false
+}
+
+export async function saveAutostartEnabled(enabled: boolean): Promise<boolean> {
+  if (isTauri()) {
+    return await invoke<boolean>('app_autostart_set', { enabled })
+  }
+  await saveAutoProxyConfig({ auto_start: enabled })
+  return enabled
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Pony Proxy",
-  "version": "0.3.69",
+  "version": "0.3.70",
   "identifier": "com.ponyjob.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -17,7 +17,8 @@
         "height": 720,
         "resizable": true,
         "fullscreen": false,
-        "decorations": false
+        "decorations": false,
+        "visible": false
       }
     ],
     "security": {
