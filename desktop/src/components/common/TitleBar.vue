@@ -92,7 +92,7 @@ onUnmounted(() => {
       <img
         :src="logoUrl"
         alt="Pony Proxy"
-        class="size-4.5 rounded-[4px] object-contain shadow-xs"
+        class="size-4.5 object-contain drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.22)] dark:drop-shadow-none"
       />
       <span class="text-xs font-medium tracking-tight text-foreground/90">Pony Proxy</span>
     </div>
