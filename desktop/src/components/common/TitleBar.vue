@@ -2,7 +2,8 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { Minus, Square, Copy, X } from '@lucide/vue'
 import { isTauri } from '@/lib/config'
-import logoUrl from '@/assets/logo.png'
+import logoDarkUrl from '@/assets/logo.png'
+import logoLightUrl from '@/assets/logo-light.png'
 
 const isMaximized = ref(false)
 
@@ -90,9 +91,14 @@ onUnmounted(() => {
     <!-- 左侧：图标与应用标识 -->
     <div data-tauri-drag-region class="flex items-center gap-2 pointer-events-none">
       <img
-        :src="logoUrl"
+        :src="logoLightUrl"
         alt="Pony Proxy"
-        class="size-4.5 object-contain drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.22)] dark:drop-shadow-none"
+        class="size-4.5 object-contain dark:hidden"
+      />
+      <img
+        :src="logoDarkUrl"
+        alt="Pony Proxy"
+        class="size-4.5 object-contain hidden dark:block"
       />
       <span class="text-xs font-medium tracking-tight text-foreground/90">Pony Proxy</span>
     </div>
