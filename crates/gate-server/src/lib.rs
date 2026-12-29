@@ -910,6 +910,37 @@ fn user_used_bytes_of(cfg: &ServerConfig, sub: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// 累加指定租户（含管理员与跨账期长连接）的已用字节，返回累加后的最新水位。
+/// 热路径先只读 `get` 避免每帧分配 String；缺失时回退 `entry().or_insert_with(...)`，
+/// 确保管理员（`quota_limit` 为 `None`）及跨账单周期被清理后的活跃连接不漏账。
+pub(crate) fn record_user_bytes(
+    map: &dashmap::DashMap<String, std::sync::atomic::AtomicU64>,
+    uid: &str,
+    len: u64,
+) -> u64 {
+    let saturating_inc = |cell: &std::sync::atomic::AtomicU64| -> u64 {
+        let mut next_val = 0u64;
+        let _ = cell.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |cur| {
+                let next = cur.saturating_add(len);
+                next_val = next;
+                Some(next)
+            },
+        );
+        next_val
+    };
+    if let Some(cell) = map.get(uid) {
+        saturating_inc(cell.value())
+    } else {
+        let entry = map
+            .entry(uid.to_string())
+            .or_insert_with(|| std::sync::atomic::AtomicU64::new(0));
+        saturating_inc(entry.value())
+    }
+}
+
 /// 合成 Clash 约定的 `subscription-userinfo` 头。
 ///
 /// `upload` 恒为 0：现有计量把上行与下行合并记在 download 侧，
@@ -1097,6 +1128,16 @@ async fn handle_ws_socket(
     }
 
     // 4. Bi-directional relay between WS binary frames and raw TCP stream with coordinated quota cancellation
+    relay_ws_tcp(ws_sender, ws_receiver, tcp_stream, claims, cfg).await;
+}
+
+pub(crate) async fn relay_ws_tcp(
+    mut ws_sender: futures_util::stream::SplitSink<WebSocket, Message>,
+    mut ws_receiver: futures_util::stream::SplitStream<WebSocket>,
+    tcp_stream: TcpStream,
+    claims: Option<pproxy_core::UserTokenClaims>,
+    cfg: Arc<ServerConfig>,
+) {
     let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
 
     let uid_up = claims.as_ref().map(|c| c.sub.clone());
@@ -1124,11 +1165,7 @@ async fn handle_ws_socket(
                                 break;
                             }
                             if let Some(ref uid) = uid_up {
-                                let total_used = if let Some(cell) = bytes_map_up.get(uid) {
-                                    cell.fetch_add(len, std::sync::atomic::Ordering::Relaxed) + len
-                                } else {
-                                    0
-                                };
+                                let total_used = record_user_bytes(&bytes_map_up, uid, len);
                                 if let Some(quota) = quota_up {
                                     if total_used >= quota {
                                         tracing::warn!(uid = %uid, "Quota exceeded in-flight (upload) -> triggering cancellation");
@@ -1171,11 +1208,7 @@ async fn handle_ws_socket(
                                 break;
                             }
                             if let Some(ref uid) = uid_down {
-                                let total_used = if let Some(cell) = bytes_map_down.get(uid) {
-                                    cell.fetch_add(len, std::sync::atomic::Ordering::Relaxed) + len
-                                } else {
-                                    0
-                                };
+                                let total_used = record_user_bytes(&bytes_map_down, uid, len);
                                 if let Some(quota) = quota_down {
                                     if total_used >= quota {
                                         tracing::warn!(uid = %uid, "Quota exceeded in-flight (download) -> cancelling and closing");

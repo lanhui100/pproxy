@@ -26,9 +26,10 @@ import {
   calculateSmoothedSpeed,
   formatSpeedParts,
   generateSpeedWaveform,
+  SPEED_WAVEFORM_SLOTS,
   type SpeedSample,
 } from '@/lib/speedTracker'
-import { buildMergedUsageChart, formatBytes, localDateKey, localHourKey } from '@/lib/usageChart'
+import { buildMergedUsageChart, formatBytes, localDateKey, localHourKey, quotaBarWidth, USAGE_CHART_MIN_SCALE_BYTES } from '@/lib/usageChart'
 import { isConfigured, setAppConfigured, refreshAppConfigured } from '@/composables/useAppConfig'
 
 const toast = useToast()
@@ -184,7 +185,7 @@ const activeUsageItems = computed(() => {
  * 极简合并用量图模型：无纵轴、无横线、紧凑间距、调用次数直观可见、合并实时网速波形
  */
 const mergedChart = computed(() => {
-  return buildMergedUsageChart(activeUsageItems.value, 320, 72)
+  return buildMergedUsageChart(activeUsageItems.value, 320, 72, USAGE_CHART_MIN_SCALE_BYTES)
 })
 
 const todayTotals = computed(() => {
@@ -225,17 +226,39 @@ interface ServerUserProfile {
   unlimited?: boolean
 }
 const serverUserProfile = ref<ServerUserProfile | null>(null)
+const profileStatus = ref<'idle' | 'loading' | 'ok' | 'error'>('idle')
+let profileReqSeq = 0
 
 async function refreshUserProfile(): Promise<void> {
-  if (!isTauri() || !userClaims.value) return
+  const claimsAtStart = userClaims.value
+  if (!isTauri() || !claimsAtStart) return
+  const seq = ++profileReqSeq
+  const expectedSub = claimsAtStart.sub
+  const expectedJti = claimsAtStart.jti
+  if (profileStatus.value === 'idle' || !serverUserProfile.value) {
+    profileStatus.value = 'loading'
+  }
+  const isStale = () =>
+    seq !== profileReqSeq ||
+    !userClaims.value ||
+    userClaims.value.sub !== expectedSub ||
+    userClaims.value.jti !== expectedJti
   try {
     const { invoke } = await import('@tauri-apps/api/core')
-    const res = (await invoke('proxy_user_profile')) as { ok: boolean; profile?: ServerUserProfile }
+    const res = (await invoke('proxy_user_profile')) as { ok: boolean; profile?: ServerUserProfile; error?: string }
+    if (isStale()) return
     if (res && res.ok && res.profile) {
       serverUserProfile.value = res.profile
+      profileStatus.value = 'ok'
+    } else if (!serverUserProfile.value) {
+      profileStatus.value = 'error'
     }
   } catch (e) {
     console.debug('Failed to query user profile from gateway:', e)
+    if (isStale()) return
+    if (!serverUserProfile.value) {
+      profileStatus.value = 'error'
+    }
   }
 }
 
@@ -249,14 +272,15 @@ const userQuotaDisplay = computed(() => {
     ? (profile && profile.quota_bytes > 0 ? profile.quota_bytes : VPS_MONTHLY_LIMIT_BYTES)
     : claims.quota_bytes
   // 真相源：优先消费服务端网关实际累计的 used_bytes，未获取到时安全兜底 0，杜绝全机流量污染
-  const used = profile?.used_bytes ?? 0
-  const pct = quota > 0 ? Math.min(100, Math.max(0, (used / quota) * 100)) : 0
+  const used = Number.isFinite(profile?.used_bytes) ? Math.max(0, profile!.used_bytes) : 0
+  const rawPct = quota > 0 && Number.isFinite(quota) ? (used / quota) * 100 : 0
+  const pct = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, rawPct)) : 0
   // 管理员“到期时间”语义 = 下一次账单周期重置点（服务端下发 expire_at / days_left）
   const deadlineTs = unlimited && profile?.expire_at ? profile.expire_at : claims.exp
   const deadline = new Date(deadlineTs * 1000)
   const isExpired = !unlimited && Date.now() > claims.exp * 1000
   const isQuotaExceeded =
-    !unlimited && (profile?.status === 'quota_exceeded' || (quota > 0 && used >= quota))
+    !unlimited && profile !== null && (profile.status === 'quota_exceeded' || (quota > 0 && used >= quota))
   return {
     sub: claims.sub,
     name: claims.name || claims.sub,
@@ -264,12 +288,15 @@ const userQuotaDisplay = computed(() => {
     quotaBytes: quota,
     maxConns: claims.max_conns,
     percent: pct.toFixed(1),
+    rawPercent: pct,
     unlimited,
     expStr: deadline.toLocaleDateString(),
     deadlineLabel: `${deadline.getMonth() + 1}月${deadline.getDate()}日`,
     daysLeft: unlimited ? (profile?.days_left ?? 0) : 0,
     isExpired,
     isQuotaExceeded,
+    synced: profile !== null,
+    syncStatus: profileStatus.value,
   }
 })
 
@@ -279,14 +306,17 @@ const vpsUsage = computed(() => {
   const totalRn = t?.total.rn
   const todayBytes = bucketBytes(todayRn)
   const todayReqs = todayRn?.requests ?? 0
-  const monthBytes = bucketBytes(totalRn)
-  const pct = Math.min(100, Math.max(0, (monthBytes / VPS_MONTHLY_LIMIT_BYTES) * 100))
+  const rawLocal = bucketBytes(totalRn)
+  const localTotalBytes = Number.isFinite(rawLocal) ? Math.max(0, rawLocal) : 0
+  const rawPct = (localTotalBytes / VPS_MONTHLY_LIMIT_BYTES) * 100
+  const pct = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, rawPct)) : 0
   return {
     todayBytes,
     todayReqs,
-    monthBytes,
+    localTotalBytes,
     monthLimitBytes: VPS_MONTHLY_LIMIT_BYTES,
     percent: pct.toFixed(2),
+    rawPercent: pct,
   }
 })
 
@@ -295,7 +325,7 @@ const speedHistory = ref<SpeedSample[]>([])
 const prevTotals = ref<{ up: number; down: number; ts: number } | null>(null)
 
 const speedChart = computed(() => {
-  return generateSpeedWaveform(speedHistory.value, 320, 72, 24, 6, 16)
+  return generateSpeedWaveform(speedHistory.value, 320, 72, SPEED_WAVEFORM_SLOTS, 6, 16)
 })
 
 const speedDownParts = computed(() => formatSpeedParts(currentSpeed.value.down))
@@ -355,10 +385,10 @@ async function refreshTraffic(): Promise<void> {
 
     if (isRunning.value) {
       currentSpeed.value = { down: mockDownDelta, up: mockUpDelta }
-      speedHistory.value = appendSpeedSample(speedHistory.value, { down: mockDownDelta, up: mockUpDelta, ts: now })
+      speedHistory.value = appendSpeedSample(speedHistory.value, { down: mockDownDelta, up: mockUpDelta, ts: now }, SPEED_WAVEFORM_SLOTS)
     } else {
       currentSpeed.value = { down: 0, up: 0 }
-      speedHistory.value = appendSpeedSample(speedHistory.value, { down: 0, up: 0, ts: now })
+      speedHistory.value = appendSpeedSample(speedHistory.value, { down: 0, up: 0, ts: now }, SPEED_WAVEFORM_SLOTS)
     }
     return
   }
@@ -385,10 +415,10 @@ async function refreshTraffic(): Promise<void> {
         currentSpeed.value,
       )
       currentSpeed.value = sp
-      speedHistory.value = appendSpeedSample(speedHistory.value, { down: sp.down, up: sp.up, ts: now })
+      speedHistory.value = appendSpeedSample(speedHistory.value, { down: sp.down, up: sp.up, ts: now }, SPEED_WAVEFORM_SLOTS)
     } else {
       currentSpeed.value = { down: 0, up: 0 }
-      speedHistory.value = appendSpeedSample(speedHistory.value, { down: 0, up: 0, ts: now })
+      speedHistory.value = appendSpeedSample(speedHistory.value, { down: 0, up: 0, ts: now }, SPEED_WAVEFORM_SLOTS)
     }
     prevTotals.value = { up: totalUp, down: totalDown, ts: now }
   } catch (e) {
@@ -761,7 +791,13 @@ async function refreshStatus() {
     isConfigured.value = cfg.configured
 
     const tunnel = await loadTunnelConfig()
-    userClaims.value = tunnel.userClaims ?? null
+    const nextClaims = tunnel.userClaims ?? null
+    if (nextClaims?.sub !== userClaims.value?.sub || nextClaims?.jti !== userClaims.value?.jti) {
+      profileReqSeq++
+      serverUserProfile.value = null
+      profileStatus.value = 'idle'
+    }
+    userClaims.value = nextClaims
     if (userClaims.value) {
       void refreshUserProfile()
     }
@@ -801,6 +837,7 @@ async function toggleProxy() {
       }
       toast.success('智能加速已开启！')
       void runAllTests()
+      if (userClaims.value) void refreshUserProfile()
     }
   } catch (e: any) {
     // 失败回滚
@@ -1255,35 +1292,51 @@ async function submitImportOrChained() {
                 <span v-if="userQuotaDisplay.isExpired" class="text-rose-500 font-medium">已过期</span>
                 <span v-else-if="userQuotaDisplay.isQuotaExceeded" class="text-rose-500 font-medium">额度已耗尽</span>
               </span>
-              <span class="font-mono tabular-nums">
+              <span v-if="userQuotaDisplay.synced" class="font-mono tabular-nums">
                 {{ formatBytes(userQuotaDisplay.usedBytes) }} / {{ formatBytes(userQuotaDisplay.quotaBytes) }}
                 <span :class="['ml-1', Number(userQuotaDisplay.percent) > 90 ? 'text-rose-500 font-medium' : Number(userQuotaDisplay.percent) > 75 ? 'text-amber-500 font-medium' : 'text-foreground font-medium']">
                   ({{ userQuotaDisplay.percent }}%)
                 </span>
+              </span>
+              <span v-else-if="userQuotaDisplay.syncStatus === 'error'" role="status" aria-live="polite" class="inline-flex items-center gap-1.5 text-amber-600">
+                <span>配额同步失败</span>
+                <button
+                  type="button"
+                  @click="refreshUserProfile"
+                  class="underline hover:text-foreground cursor-pointer"
+                >
+                  重试
+                </button>
+              </span>
+              <span v-else class="font-mono tabular-nums text-muted-foreground/70">
+                同步中… / {{ formatBytes(userQuotaDisplay.quotaBytes) }}
               </span>
             </div>
             <div class="h-1.5 w-full rounded-full bg-muted overflow-hidden">
               <div
                 class="h-full rounded-full transition-all duration-500"
                 :class="[Number(userQuotaDisplay.percent) > 90 ? 'bg-rose-500' : Number(userQuotaDisplay.percent) > 75 ? 'bg-amber-500' : 'bg-primary']"
-                :style="{ width: `${Math.max(1, Math.min(100, Number(userQuotaDisplay.percent)))}%` }"
+                :style="{ width: userQuotaDisplay.synced ? quotaBarWidth(userQuotaDisplay.rawPercent) : '0%' }"
               ></div>
             </div>
             <div class="flex items-center justify-between text-[10px] text-muted-foreground/75 pt-0.5">
-              <span v-if="userQuotaDisplay.unlimited">
+              <span v-if="userQuotaDisplay.unlimited && userQuotaDisplay.synced">
                 账单重置：{{ userQuotaDisplay.deadlineLabel }}（剩 {{ userQuotaDisplay.daysLeft }} 天）
+              </span>
+              <span v-else-if="userQuotaDisplay.unlimited">
+                账单重置：待同步
               </span>
               <span v-else>到期时间：{{ userQuotaDisplay.expStr }}</span>
               <span>最大并发：{{ userQuotaDisplay.maxConns }}</span>
             </div>
           </div>
 
-          <!-- VPS 月度用量指示（无用户令牌时回退展示默认 VPS 500GB） -->
+          <!-- 无用户令牌时的本机出口R累计参考（不伪装为服务端整机月度账单） -->
           <div v-else class="pt-3.5 space-y-1.5 text-xs">
             <div class="flex items-center justify-between text-[11px] text-muted-foreground">
-              <span>VPS月度用量</span>
+              <span title="未绑定多租户令牌，仅统计本机经出口R累计流量（不按账单日重置）">本机出口R累计</span>
               <span class="font-mono tabular-nums">
-                {{ formatBytes(vpsUsage.monthBytes) }} / 500GB
+                {{ formatBytes(vpsUsage.localTotalBytes) }} / 500 GB
                 <span :class="['ml-1', Number(vpsUsage.percent) > 80 ? 'text-amber-500 font-medium' : 'text-foreground font-medium']">
                   ({{ vpsUsage.percent }}%)
                 </span>
@@ -1291,8 +1344,9 @@ async function submitImportOrChained() {
             </div>
             <div class="h-1.5 w-full rounded-full bg-muted overflow-hidden">
               <div
-                class="h-full rounded-full bg-primary transition-all duration-500"
-                :style="{ width: `${Math.max(1, Number(vpsUsage.percent))}%` }"
+                class="h-full rounded-full transition-all duration-500"
+                :class="[Number(vpsUsage.percent) > 80 ? 'bg-amber-500' : 'bg-primary']"
+                :style="{ width: quotaBarWidth(vpsUsage.rawPercent) }"
               ></div>
             </div>
           </div>

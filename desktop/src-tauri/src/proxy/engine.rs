@@ -333,7 +333,31 @@ async fn handle_conn(
         return stream.write_all(resp.as_bytes()).await;
     }
 
-    dispatch(stream, cfg, stats, req).await
+    dispatch(stream, cfg, stats, req, true).await
+}
+
+/// 内部拨测专用请求头（仅回环监听信任；转发前一律剥离，避免泄露至上游/目标站）。
+pub(crate) const INTERNAL_PROBE_HEADER: &str = "X-PProxy-Internal-Probe";
+
+/// 剥离所有 `X-PProxy-Internal-Probe` 头行，并返回是否携带了值为 `1` 的内部拨测标记。
+fn strip_internal_probe_header(head: &str) -> (String, bool) {
+    let mut is_probe = false;
+    let mut out = String::with_capacity(head.len());
+    for (idx, line) in head.split_inclusive("\r\n").enumerate() {
+        let stripped = line.strip_suffix("\r\n").unwrap_or(line);
+        if idx > 0 {
+            if let Some((name, value)) = stripped.split_once(':') {
+                if name.trim().eq_ignore_ascii_case(INTERNAL_PROBE_HEADER) {
+                    if value.trim() == "1" {
+                        is_probe = true;
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    (out, is_probe)
 }
 
 /// 解析已完成读头的请求并分派（回环引擎与 LAN 监听共用同一套 decide/建连逻辑）。
@@ -342,8 +366,11 @@ async fn dispatch(
     cfg: &EngineConfig,
     stats: &EngineStats,
     req: ReadRequest,
+    allow_internal_probe: bool,
 ) -> std::io::Result<()> {
-    let Some(parsed) = parse_head(&req.head) else {
+    let (clean_head, has_probe_header) = strip_internal_probe_header(&req.head);
+    let is_probe = allow_internal_probe && has_probe_header;
+    let Some(parsed) = parse_head(&clean_head) else {
         return stream
             .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
             .await;
@@ -356,41 +383,45 @@ async fn dispatch(
     };
     let mode_snapshot = *cfg.mode.borrow();
     let route = decide(&parsed.host, &wl_snapshot, mode_snapshot);
+    let probe_stats = EngineStats::default();
+    let active_stats = if is_probe { &probe_stats } else { stats };
     match route {
         Route::Direct => {
-            stats.direct.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            direct_relay(stream, parsed, &req.head, &req.preamble, cfg.limits).await
+            active_stats.direct.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            direct_relay(stream, parsed, &clean_head, &req.preamble, cfg.limits).await
         }
         Route::Tunnel => {
-            stats.tunneled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            active_stats.tunneled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let upstream = cfg.upstream.borrow().clone();
             let result = match upstream {
                 Some(u) => super::engine_upstream::connect_and_relay(
                     stream,
                     parsed,
-                    &req.head,
+                    &clean_head,
                     &req.preamble,
                     &u,
-                    stats,
+                    active_stats,
                     cfg.limits,
                 )
                 .await,
                 None => super::engine_tunnel::connect_and_relay(
                     stream,
                     parsed,
-                    &req.head,
+                    &clean_head,
                     &req.preamble,
                     cfg,
-                    stats,
+                    active_stats,
                 )
                 .await,
             };
             match result {
                 Ok(()) => Ok(()),
                 Err(e) => {
-                    stats.errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    *stats.last_error.lock().unwrap_or_else(|p| p.into_inner()) =
-                        Some(e.to_string());
+                    if !is_probe {
+                        stats.errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        *stats.last_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(e.to_string());
+                    }
                     Err(e)
                 }
             }
@@ -741,7 +772,7 @@ async fn handle_lan_conn(
 
     // 3) 客户端给本监听的 Proxy-Authorization 不外泄给上游/目标；preamble 保持原始字节。
     req.head = strip_proxy_authorization(&req.head);
-    dispatch(stream, &cfg.engine, &cfg.stats, req).await
+    dispatch(stream, &cfg.engine, &cfg.stats, req, false).await
 }
 
 /// 解析 `Proxy-Authorization: Basic base64(user:pass)`（头名大小写不敏感）。
@@ -1440,5 +1471,23 @@ mod integration {
             Err(_) => {} // RST 同样视为已关闭
         }
     }
-}
 
+    #[test]
+    fn strip_internal_probe_header_detects_and_removes_marker() {
+        let head = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nx-pproxy-internal-probe: 1\r\n\r\n";
+        let (clean, is_probe) = strip_internal_probe_header(head);
+        assert!(is_probe);
+        assert!(!clean.to_ascii_lowercase().contains("x-pproxy-internal-probe"));
+        assert!(clean.contains("Host: example.com:443\r\n\r\n"));
+
+        let spoof = "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-PProxy-Internal-Probe: 0\r\n\r\n";
+        let (clean_spoof, is_probe_spoof) = strip_internal_probe_header(spoof);
+        assert!(!is_probe_spoof);
+        assert!(!clean_spoof.to_ascii_lowercase().contains("x-pproxy-internal-probe"));
+
+        let normal = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
+        let (clean_normal, is_probe_normal) = strip_internal_probe_header(normal);
+        assert!(!is_probe_normal);
+        assert_eq!(clean_normal, normal);
+    }
+}

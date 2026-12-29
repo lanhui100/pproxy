@@ -6,6 +6,7 @@ import {
   formatSpeed,
   formatSpeedParts,
   generateSpeedWaveform,
+  SPEED_WAVEFORM_SLOTS,
   type SpeedSample,
 } from './speedTracker'
 
@@ -169,5 +170,18 @@ describe('speedTracker: generateSpeedWaveform', () => {
     expect(wf.maxSpeed).toBe(7000) // down(5000) + up(2000)
     expect(wf.points.split(' ').length).toBe(10)
     expect(wf.area).toContain('L 100,19')
+  })
+
+  it('aligns default window capacity with waveform slots so left edge is filled', () => {
+    let history: SpeedSample[] = []
+    for (let i = 1; i <= 30; i++) {
+      history = appendSpeedSample(history, { down: 10240, up: 0, ts: i * 1000 })
+    }
+    expect(history.length).toBe(SPEED_WAVEFORM_SLOTS)
+    const wf = generateSpeedWaveform(history, 320, 72, SPEED_WAVEFORM_SLOTS, 6, 16)
+    const pts = wf.points.split(' ')
+    expect(pts.length).toBe(SPEED_WAVEFORM_SLOTS)
+    // 所有点均为 10 KB/s，左端第 0 个槽位不应被填 0（y 应等于顶部 topPad=6，而非基线 56）
+    expect(pts[0]).toBe('0,6')
   })
 })

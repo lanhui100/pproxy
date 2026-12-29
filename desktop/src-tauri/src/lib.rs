@@ -895,7 +895,18 @@ async fn proxy_user_profile() -> serde_json::Value {
   let (eff_url, _) = tunnel_config_load();
   let gate_urls = eff_url.unwrap_or_else(|| DEFAULT_TUNNEL_URLS.to_string());
 
-  for raw_url in gate_urls.split(';') {
+  let client = match reqwest::Client::builder()
+    .no_proxy()
+    .timeout(std::time::Duration::from_secs(5))
+    .build()
+  {
+    Ok(c) => c,
+    Err(e) => {
+      return serde_json::json!({ "ok": false, "error": format!("http client init failed: {e}") });
+    }
+  };
+
+  for raw_url in gate_urls.split([',', ';', '\n']) {
     let raw_url = raw_url.trim();
     if raw_url.is_empty() { continue; }
     let http_base = if raw_url.starts_with("wss://") {
@@ -908,6 +919,7 @@ async fn proxy_user_profile() -> serde_json::Value {
     let base = match url::Url::parse(&http_base) {
       Ok(u) => {
         let host = u.host_str().unwrap_or_default();
+        if host.is_empty() { continue; }
         let port_str = u.port().map(|p| format!(":{}", p)).unwrap_or_default();
         format!("{}://{}{}", u.scheme(), host, port_str)
       }
@@ -915,10 +927,6 @@ async fn proxy_user_profile() -> serde_json::Value {
     };
 
     let profile_url = format!("{}/api/user/profile", base);
-    let client = reqwest::Client::builder()
-      .timeout(std::time::Duration::from_secs(3))
-      .build();
-    let Ok(client) = client else { continue; };
 
     if let Ok(resp) = client.get(&profile_url)
       .header("Authorization", format!("Bearer {}", token))
@@ -1603,7 +1611,7 @@ fn proxy_status() -> serde_json::Value {
 }
 async fn dial_via_proxy(proxy_addr: &str, host: &str, port: u16) -> std::io::Result<()> {
     let mut s = tokio::net::TcpStream::connect(proxy_addr).await?;
-    let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+    let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n{}: 1\r\n\r\n", proxy::engine::INTERNAL_PROBE_HEADER);
     s.write_all(req.as_bytes()).await?;
     let mut buf: Vec<u8> = Vec::with_capacity(128);
     let mut tmp = [0u8; 1024];
@@ -1709,9 +1717,176 @@ fn today_str() -> String { chrono::Local::now().format("%Y-%m-%d").to_string() }
 
 fn current_hour_str() -> String { chrono::Local::now().format("%Y-%m-%d %H:00").to_string() }
 
+fn rollover_traffic_day(st: &mut TrafficPersist, today: &str) {
+    // 若磁盘日期非空且 today <= st.date（含时钟回拨），直接返回，避免误归档未来日或回退账本日期
+    if !st.date.is_empty() && today <= st.date.as_str() {
+        return;
+    }
+    // rollover：把旧今日归档（有内容才归档），仅保留最近 6 个已结束天
+    if !st.date.is_empty()
+        && (st.today_cf.reqs > 0 || st.today_cf.up > 0 || st.today_cf.down > 0
+            || st.today_vercel.reqs > 0 || st.today_vercel.up > 0 || st.today_vercel.down > 0
+            || st.today_rn.reqs > 0 || st.today_rn.up > 0 || st.today_rn.down > 0
+            || st.today_upstream.reqs > 0 || st.today_upstream.up > 0 || st.today_upstream.down > 0)
+    {
+        st.history.push(DayEntry {
+            date: st.date.clone(),
+            cf: st.today_cf.clone(),
+            vercel: st.today_vercel.clone(),
+            rn: st.today_rn.clone(),
+            upstream: st.today_upstream.clone(),
+        });
+        let keep = st.history.len().saturating_sub(6);
+        if keep > 0 {
+            st.history.drain(0..keep);
+        }
+    }
+    st.date = today.to_string();
+    st.today_cf = EgressBucket::default();
+    st.today_vercel = EgressBucket::default();
+    st.today_rn = EgressBucket::default();
+    st.today_upstream = EgressBucket::default();
+}
+
+fn rollover_traffic_hour(st: &mut TrafficPersist, cur_hour: &str) {
+    // 若已存在小时桶且 cur_hour <= last（含时钟回拨），直接返回，避免追加乱序/重复小时桶
+    if st
+        .hourly
+        .last()
+        .map(|h| h.hour.as_str())
+        .is_some_and(|last| cur_hour <= last)
+    {
+        return;
+    }
+    st.hourly.push(HourEntry {
+        hour: cur_hour.to_string(),
+        cf: EgressBucket::default(),
+        vercel: EgressBucket::default(),
+        rn: EgressBucket::default(),
+        upstream: EgressBucket::default(),
+    });
+    let keep = st.hourly.len().saturating_sub(24);
+    if keep > 0 {
+        st.hourly.drain(0..keep);
+    }
+}
+
+/// 纯函数核心：把引擎原子计数 `cur` 相对基线 `base` 的增量合并进 `st`。
+///
+/// 跨日/跨小时归属规则：
+/// - 进程内连续采样（`base.is_some()`）：先将未归档增量 `d` 并入旧日/旧小时桶，再执行 rollover，
+///   避免跨午夜/整点前最后一分钟的流量被错算进新的一天或新的小时。
+/// - 进程冷启动首次采样（`base.is_none()`）：本进程流量产生于当前 `today`/`cur_hour`，
+///   先执行 rollover（归档旧磁盘账本），再将启动早期增量并入当前日/当前小时桶。
+fn merge_traffic_snapshot(
+    st: &mut TrafficPersist,
+    base: &mut Option<TrafficRawCounters>,
+    cur: TrafficRawCounters,
+    today: &str,
+    cur_hour: &str,
+) {
+    // 首次采样（本进程流量属当前时间）或账本缺日期/缺小时桶时，日与小时同时先 rollover，
+    // 保证日桶与小时桶归属始终同口径、不分裂。
+    let rollover_before_merge = base.is_none() || st.date.is_empty() || st.hourly.is_empty();
+    if rollover_before_merge {
+        rollover_traffic_day(st, today);
+        rollover_traffic_hour(st, cur_hour);
+    }
+
+    // 进程内 ENGINE_STATS 恒从 0 累加，首次快照前尚未并入持久化账本的增量就是 cur 本身，
+    // 必须以全 0 为初值（unwrap_or_default），否则启动早期（含托盘静默自启首 60s）流量会被直接吞掉。
+    let b = base.unwrap_or_default();
+    let d = (
+        cur.0.saturating_sub(b.0),
+        cur.1.saturating_sub(b.1),
+        cur.2.saturating_sub(b.2),
+        cur.3.saturating_sub(b.3),
+        cur.4.saturating_sub(b.4),
+        cur.5.saturating_sub(b.5),
+        cur.6.saturating_sub(b.6),
+        cur.7.saturating_sub(b.7),
+        cur.8.saturating_sub(b.8),
+        cur.9.saturating_sub(b.9),
+        cur.10.saturating_sub(b.10),
+        cur.11.saturating_sub(b.11),
+    );
+    if d != (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) {
+        st.today_cf.up = st.today_cf.up.saturating_add(d.0);
+        st.today_cf.down = st.today_cf.down.saturating_add(d.1);
+        st.today_cf.reqs = st.today_cf.reqs.saturating_add(d.2);
+        st.today_vercel.up = st.today_vercel.up.saturating_add(d.3);
+        st.today_vercel.down = st.today_vercel.down.saturating_add(d.4);
+        st.today_vercel.reqs = st.today_vercel.reqs.saturating_add(d.5);
+        st.today_rn.up = st.today_rn.up.saturating_add(d.6);
+        st.today_rn.down = st.today_rn.down.saturating_add(d.7);
+        st.today_rn.reqs = st.today_rn.reqs.saturating_add(d.8);
+        st.today_upstream.up = st.today_upstream.up.saturating_add(d.9);
+        st.today_upstream.down = st.today_upstream.down.saturating_add(d.10);
+        st.today_upstream.reqs = st.today_upstream.reqs.saturating_add(d.11);
+
+        st.total_cf.up = st.total_cf.up.saturating_add(d.0);
+        st.total_cf.down = st.total_cf.down.saturating_add(d.1);
+        st.total_cf.reqs = st.total_cf.reqs.saturating_add(d.2);
+        st.total_vercel.up = st.total_vercel.up.saturating_add(d.3);
+        st.total_vercel.down = st.total_vercel.down.saturating_add(d.4);
+        st.total_vercel.reqs = st.total_vercel.reqs.saturating_add(d.5);
+        st.total_rn.up = st.total_rn.up.saturating_add(d.6);
+        st.total_rn.down = st.total_rn.down.saturating_add(d.7);
+        st.total_rn.reqs = st.total_rn.reqs.saturating_add(d.8);
+        st.total_upstream.up = st.total_upstream.up.saturating_add(d.9);
+        st.total_upstream.down = st.total_upstream.down.saturating_add(d.10);
+        st.total_upstream.reqs = st.total_upstream.reqs.saturating_add(d.11);
+
+        if let Some(last_h) = st.hourly.last_mut() {
+            last_h.cf.up = last_h.cf.up.saturating_add(d.0);
+            last_h.cf.down = last_h.cf.down.saturating_add(d.1);
+            last_h.cf.reqs = last_h.cf.reqs.saturating_add(d.2);
+            last_h.vercel.up = last_h.vercel.up.saturating_add(d.3);
+            last_h.vercel.down = last_h.vercel.down.saturating_add(d.4);
+            last_h.vercel.reqs = last_h.vercel.reqs.saturating_add(d.5);
+            last_h.rn.up = last_h.rn.up.saturating_add(d.6);
+            last_h.rn.down = last_h.rn.down.saturating_add(d.7);
+            last_h.rn.reqs = last_h.rn.reqs.saturating_add(d.8);
+            last_h.upstream.up = last_h.upstream.up.saturating_add(d.9);
+            last_h.upstream.down = last_h.upstream.down.saturating_add(d.10);
+            last_h.upstream.reqs = last_h.upstream.reqs.saturating_add(d.11);
+        }
+    }
+
+    if !rollover_before_merge {
+        rollover_traffic_day(st, today);
+        rollover_traffic_hour(st, cur_hour);
+    }
+
+    // 基线按字段单调不降，防止外部传入过期快照导致基线回退与重复计入
+    *base = Some((
+        cur.0.max(b.0),
+        cur.1.max(b.1),
+        cur.2.max(b.2),
+        cur.3.max(b.3),
+        cur.4.max(b.4),
+        cur.5.max(b.5),
+        cur.6.max(b.6),
+        cur.7.max(b.7),
+        cur.8.max(b.8),
+        cur.9.max(b.9),
+        cur.10.max(b.10),
+        cur.11.max(b.11),
+    ));
+}
+
 /// 合并引擎原子计数增量，返回当日 + 累计 + 历史快照（不碰磁盘）。
 fn traffic_snapshot() -> TrafficPersist {
     use std::sync::atomic::Ordering::Relaxed;
+    let mut guard = TRAFFIC_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut st = guard.take().unwrap_or_else(|| {
+        std::fs::read_to_string(traffic_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<TrafficPersist>(&s).ok())
+            .unwrap_or_default()
+    });
+    let mut base = TRAFFIC_BASE.lock().unwrap_or_else(|p| p.into_inner());
+    // 在持有 TRAFFIC_STATE + TRAFFIC_BASE 锁后再读取 ENGINE_STATS，确保并发采样严格串行
     let cur = {
         let s = get_or_init_engine_stats();
         (
@@ -1729,115 +1904,9 @@ fn traffic_snapshot() -> TrafficPersist {
             s.upstream_reqs.load(Relaxed),
         )
     };
-    let mut guard = TRAFFIC_STATE.lock().unwrap_or_else(|p| p.into_inner());
-    let mut st = guard.take().unwrap_or_else(|| {
-        std::fs::read_to_string(traffic_path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<TrafficPersist>(&s).ok())
-            .unwrap_or_default()
-    });
     let today = today_str();
-    if st.date != today {
-        // rollover：把旧今日归档（有内容才归档），仅保留最近 6 个已结束天
-        if !st.date.is_empty()
-            && (st.today_cf.reqs > 0 || st.today_cf.up > 0 || st.today_cf.down > 0
-                || st.today_vercel.reqs > 0 || st.today_vercel.up > 0 || st.today_vercel.down > 0
-                || st.today_rn.reqs > 0 || st.today_rn.up > 0 || st.today_rn.down > 0
-                || st.today_upstream.reqs > 0 || st.today_upstream.up > 0 || st.today_upstream.down > 0)
-        {
-            st.history.push(DayEntry {
-                date: st.date.clone(),
-                cf: st.today_cf.clone(),
-                vercel: st.today_vercel.clone(),
-                rn: st.today_rn.clone(),
-                upstream: st.today_upstream.clone(),
-            });
-            let keep = st.history.len().saturating_sub(6);
-            if keep > 0 {
-                st.history.drain(0..keep);
-            }
-        }
-        st.date = today;
-        st.today_cf = EgressBucket::default();
-        st.today_vercel = EgressBucket::default();
-        st.today_rn = EgressBucket::default();
-        st.today_upstream = EgressBucket::default();
-    }
-
     let cur_hour = current_hour_str();
-    if st.hourly.last().map(|h| &h.hour) != Some(&cur_hour) {
-        st.hourly.push(HourEntry {
-            hour: cur_hour,
-            cf: EgressBucket::default(),
-            vercel: EgressBucket::default(),
-            rn: EgressBucket::default(),
-            upstream: EgressBucket::default(),
-        });
-        let keep = st.hourly.len().saturating_sub(24);
-        if keep > 0 {
-            st.hourly.drain(0..keep);
-        }
-    }
-
-    let mut base = TRAFFIC_BASE.lock().unwrap_or_else(|p| p.into_inner());
-    let b = base.unwrap_or(cur);
-    let d = (
-        cur.0.saturating_sub(b.0),
-        cur.1.saturating_sub(b.1),
-        cur.2.saturating_sub(b.2),
-        cur.3.saturating_sub(b.3),
-        cur.4.saturating_sub(b.4),
-        cur.5.saturating_sub(b.5),
-        cur.6.saturating_sub(b.6),
-        cur.7.saturating_sub(b.7),
-        cur.8.saturating_sub(b.8),
-        cur.9.saturating_sub(b.9),
-        cur.10.saturating_sub(b.10),
-        cur.11.saturating_sub(b.11),
-    );
-    if d != (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) {
-        st.today_cf.up += d.0;
-        st.today_cf.down += d.1;
-        st.today_cf.reqs += d.2;
-        st.today_vercel.up += d.3;
-        st.today_vercel.down += d.4;
-        st.today_vercel.reqs += d.5;
-        st.today_rn.up += d.6;
-        st.today_rn.down += d.7;
-        st.today_rn.reqs += d.8;
-        st.today_upstream.up += d.9;
-        st.today_upstream.down += d.10;
-        st.today_upstream.reqs += d.11;
-
-        st.total_cf.up += d.0;
-        st.total_cf.down += d.1;
-        st.total_cf.reqs += d.2;
-        st.total_vercel.up += d.3;
-        st.total_vercel.down += d.4;
-        st.total_vercel.reqs += d.5;
-        st.total_rn.up += d.6;
-        st.total_rn.down += d.7;
-        st.total_rn.reqs += d.8;
-        st.total_upstream.up += d.9;
-        st.total_upstream.down += d.10;
-        st.total_upstream.reqs += d.11;
-
-        if let Some(last_h) = st.hourly.last_mut() {
-            last_h.cf.up += d.0;
-            last_h.cf.down += d.1;
-            last_h.cf.reqs += d.2;
-            last_h.vercel.up += d.3;
-            last_h.vercel.down += d.4;
-            last_h.vercel.reqs += d.5;
-            last_h.rn.up += d.6;
-            last_h.rn.down += d.7;
-            last_h.rn.reqs += d.8;
-            last_h.upstream.up += d.9;
-            last_h.upstream.down += d.10;
-            last_h.upstream.reqs += d.11;
-        }
-    }
-    *base = Some(cur);
+    merge_traffic_snapshot(&mut st, &mut base, cur, &today, &cur_hour);
     let snap = st.clone();
     *guard = Some(st);
     snap
@@ -3153,5 +3222,165 @@ mod tests {
         let svg = qr.unwrap();
         assert!(svg.contains("<svg"));
         assert!(svg.contains("</svg>"));
+    }
+
+    #[test]
+    fn traffic_snapshot_preserves_early_startup_traffic_without_double_counting() {
+        let mut st = TrafficPersist {
+            date: "2026-12-29".to_string(),
+            today_cf: EgressBucket { up: 10, down: 20, reqs: 1 },
+            total_cf: EgressBucket { up: 10, down: 20, reqs: 1 },
+            today_rn: EgressBucket { up: 50, down: 60, reqs: 2 },
+            total_rn: EgressBucket { up: 150, down: 160, reqs: 5 },
+            hourly: vec![HourEntry {
+                hour: "2026-12-29 10:00".to_string(),
+                cf: EgressBucket { up: 10, down: 20, reqs: 1 },
+                vercel: EgressBucket::default(),
+                rn: EgressBucket { up: 50, down: 60, reqs: 2 },
+                upstream: EgressBucket::default(),
+            }],
+            ..TrafficPersist::default()
+        };
+        let mut base: Option<TrafficRawCounters> = None;
+        let startup_cur: TrafficRawCounters = (100, 200, 1, 300, 400, 2, 500, 600, 3, 700, 800, 4);
+
+        // 1. 首次快照：在已有持久化账本基础上完整合入全部 4 个出口的启动早期流量
+        merge_traffic_snapshot(&mut st, &mut base, startup_cur, "2026-12-29", "2026-12-29 10:00");
+        assert_eq!((st.today_cf.up, st.today_cf.down, st.today_cf.reqs), (110, 220, 2));
+        assert_eq!((st.total_cf.up, st.total_cf.down, st.total_cf.reqs), (110, 220, 2));
+        assert_eq!((st.today_vercel.up, st.today_vercel.down, st.today_vercel.reqs), (300, 400, 2));
+        assert_eq!((st.total_vercel.up, st.total_vercel.down, st.total_vercel.reqs), (300, 400, 2));
+        assert_eq!((st.today_rn.up, st.today_rn.down, st.today_rn.reqs), (550, 660, 5));
+        assert_eq!((st.total_rn.up, st.total_rn.down, st.total_rn.reqs), (650, 760, 8));
+        assert_eq!((st.today_upstream.up, st.today_upstream.down, st.today_upstream.reqs), (700, 800, 4));
+        assert_eq!((st.total_upstream.up, st.total_upstream.down, st.total_upstream.reqs), (700, 800, 4));
+        let h = st.hourly.last().unwrap();
+        assert_eq!((h.cf.up, h.vercel.down, h.rn.down, h.upstream.reqs), (110, 400, 660, 4));
+
+        // 2. 相同 cur 再次快照不应重复累加
+        merge_traffic_snapshot(&mut st, &mut base, startup_cur, "2026-12-29", "2026-12-29 10:00");
+        assert_eq!(st.today_rn.up, 550);
+        assert_eq!(st.total_rn.down, 760);
+
+        // 3. 后续正向增量只累加差值
+        let next_cur: TrafficRawCounters = (120, 230, 2, 310, 420, 3, 550, 660, 4, 710, 820, 5);
+        merge_traffic_snapshot(&mut st, &mut base, next_cur, "2026-12-29", "2026-12-29 10:00");
+        assert_eq!((st.today_cf.up, st.today_cf.down, st.today_cf.reqs), (130, 250, 3));
+        assert_eq!((st.today_vercel.up, st.today_vercel.down, st.today_vercel.reqs), (310, 420, 3));
+        assert_eq!((st.today_rn.up, st.today_rn.down, st.today_rn.reqs), (600, 720, 6));
+        assert_eq!((st.today_upstream.up, st.today_upstream.down, st.today_upstream.reqs), (710, 820, 5));
+
+        // 4. 传入过期 cur < base 不重复累加且不回退基线
+        merge_traffic_snapshot(&mut st, &mut base, startup_cur, "2026-12-29", "2026-12-29 10:00");
+        assert_eq!(base, Some(next_cur));
+        assert_eq!(st.today_rn.up, 600);
+
+        // 5. 过期快照之后的再增长仅累加相对 next_cur 的增量
+        let third_cur: TrafficRawCounters = (120, 230, 2, 310, 420, 3, 560, 670, 5, 710, 820, 5);
+        merge_traffic_snapshot(&mut st, &mut base, third_cur, "2026-12-29", "2026-12-29 10:00");
+        assert_eq!((st.today_rn.up, st.today_rn.down, st.today_rn.reqs), (610, 730, 7));
+        assert_eq!((st.total_rn.up, st.total_rn.down, st.total_rn.reqs), (710, 830, 10));
+    }
+
+    #[test]
+    fn merge_traffic_snapshot_attributes_delta_before_in_process_rollover() {
+        let mut st = TrafficPersist::default();
+        let mut base: Option<TrafficRawCounters> = None;
+        let cur1: TrafficRawCounters = (0, 0, 0, 0, 0, 0, 100, 200, 1, 0, 0, 0);
+
+        // 冷启动：初始化 date/hourly 并写入 2026-12-28 23:00
+        merge_traffic_snapshot(&mut st, &mut base, cur1, "2026-12-28", "2026-12-28 23:00");
+        assert_eq!(st.date, "2026-12-28");
+        assert_eq!(st.today_rn.up, 100);
+        assert_eq!(st.hourly.len(), 1);
+        assert_eq!(st.hourly[0].hour, "2026-12-28 23:00");
+
+        // 同进程跨午夜+跨小时：未归档增量 (40, 80, 2) 必须归入 2026-12-28 和 23:00，新日/新小时从 0 起步
+        let cur2: TrafficRawCounters = (0, 0, 0, 0, 0, 0, 140, 280, 3, 0, 0, 0);
+        merge_traffic_snapshot(&mut st, &mut base, cur2, "2026-12-29", "2026-12-29 00:00");
+        assert_eq!(st.history.len(), 1);
+        assert_eq!(st.history[0].date, "2026-12-28");
+        assert_eq!((st.history[0].rn.up, st.history[0].rn.down, st.history[0].rn.reqs), (140, 280, 3));
+        assert_eq!(st.date, "2026-12-29");
+        assert_eq!((st.today_rn.up, st.today_rn.down, st.today_rn.reqs), (0, 0, 0));
+        assert_eq!(st.hourly.len(), 2);
+        assert_eq!((st.hourly[0].rn.up, st.hourly[0].rn.down, st.hourly[0].rn.reqs), (140, 280, 3));
+        assert_eq!(st.hourly[1].hour, "2026-12-29 00:00");
+        assert_eq!((st.hourly[1].rn.up, st.hourly[1].rn.down, st.hourly[1].rn.reqs), (0, 0, 0));
+        assert_eq!((st.total_rn.up, st.total_rn.down, st.total_rn.reqs), (140, 280, 3));
+
+        // 同进程仅跨小时不跨日：增量归入旧小时 00:00，新小时 01:00 从 0 起步
+        let cur2b: TrafficRawCounters = (0, 0, 0, 0, 0, 0, 150, 300, 4, 0, 0, 0);
+        merge_traffic_snapshot(&mut st, &mut base, cur2b, "2026-12-29", "2026-12-29 01:00");
+        assert_eq!(st.date, "2026-12-29");
+        assert_eq!((st.today_rn.up, st.today_rn.down, st.today_rn.reqs), (10, 20, 1));
+        assert_eq!(st.hourly.len(), 3);
+        assert_eq!(st.hourly[1].hour, "2026-12-29 00:00");
+        assert_eq!((st.hourly[1].rn.up, st.hourly[1].rn.down, st.hourly[1].rn.reqs), (10, 20, 1));
+        assert_eq!(st.hourly[2].hour, "2026-12-29 01:00");
+        assert_eq!((st.hourly[2].rn.up, st.hourly[2].rn.down, st.hourly[2].rn.reqs), (0, 0, 0));
+
+        // 跨日重启（base=None）：昨日账本直接归档，本进程启动早期流量归入今日新小时
+        let mut restart_base: Option<TrafficRawCounters> = None;
+        let cur3: TrafficRawCounters = (0, 0, 0, 0, 0, 0, 30, 50, 1, 0, 0, 0);
+        merge_traffic_snapshot(&mut st, &mut restart_base, cur3, "2026-12-30", "2026-12-30 09:00");
+        assert_eq!(st.history.last().unwrap().date, "2026-12-29");
+        assert_eq!(
+            (st.history.last().unwrap().rn.up, st.history.last().unwrap().rn.down, st.history.last().unwrap().rn.reqs),
+            (10, 20, 1)
+        );
+        assert_eq!(st.date, "2026-12-30");
+        assert_eq!((st.today_rn.up, st.today_rn.down, st.today_rn.reqs), (30, 50, 1));
+        assert_eq!(st.hourly.last().unwrap().hour, "2026-12-30 09:00");
+        assert_eq!(
+            (st.hourly.last().unwrap().rn.up, st.hourly.last().unwrap().rn.down, st.hourly.last().unwrap().rn.reqs),
+            (30, 50, 1)
+        );
+        assert_eq!((st.total_rn.up, st.total_rn.down, st.total_rn.reqs), (180, 350, 5));
+
+        // 时钟回拨防护：today < st.date 与 cur_hour < last 不误归档未来日、不追加乱序小时桶
+        let prev_history_len = st.history.len();
+        let prev_hourly_len = st.hourly.len();
+        let cur4: TrafficRawCounters = (0, 0, 0, 0, 0, 0, 35, 60, 2, 0, 0, 0);
+        merge_traffic_snapshot(&mut st, &mut restart_base, cur4, "2026-12-29", "2026-12-30 08:00");
+        assert_eq!(st.date, "2026-12-30");
+        assert_eq!(st.history.len(), prev_history_len);
+        assert_eq!(st.hourly.len(), prev_hourly_len);
+        assert_eq!(st.hourly.last().unwrap().hour, "2026-12-30 09:00");
+        assert_eq!((st.today_rn.up, st.today_rn.down, st.today_rn.reqs), (35, 60, 2));
+    }
+
+    #[test]
+    fn rollover_traffic_caps_history_and_hourly_and_skips_empty_day() {
+        let mut st = TrafficPersist {
+            date: "2026-12-01".to_string(),
+            ..TrafficPersist::default()
+        };
+        // 空账本跨日不应写入 history
+        rollover_traffic_day(&mut st, "2026-12-02");
+        assert!(st.history.is_empty());
+
+        // 连续 8 个非空日（覆盖仅 reqs / 仅 up / 仅 down）仅保留最近 6 天
+        for d in 2..=9u32 {
+            match d % 3 {
+                0 => st.today_cf.reqs = 1,
+                1 => st.today_vercel.up = 10,
+                _ => st.today_upstream.down = 20,
+            }
+            rollover_traffic_day(&mut st, &format!("2026-12-{:02}", d + 1));
+        }
+        assert_eq!(st.history.len(), 6);
+        assert_eq!(st.history.first().unwrap().date, "2026-12-04");
+        assert_eq!(st.history.last().unwrap().date, "2026-12-09");
+
+        // 连续 26 小时仅保留最近 24 小时
+        for h in 0..26u32 {
+            let day = 1 + (h / 24);
+            let hr = h % 24;
+            rollover_traffic_hour(&mut st, &format!("2026-12-{day:02} {hr:02}:00"));
+        }
+        assert_eq!(st.hourly.len(), 24);
+        assert_eq!(st.hourly.first().unwrap().hour, "2026-12-01 02:00");
+        assert_eq!(st.hourly.last().unwrap().hour, "2026-12-02 01:00");
     }
 }

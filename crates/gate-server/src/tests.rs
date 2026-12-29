@@ -813,4 +813,235 @@ mod tests {
             .unwrap();
         assert_eq!(resp_after.status(), StatusCode::UNAUTHORIZED);
     }
+
+    /// 回归测试：管理员（quota_limit 为 None）或跨账期被清理后的 WS 连接，
+    /// 经 record_user_bytes 记账时必须自动建桶累加、饱和不溢出，并联动 UsageManager 与 /api/user/profile。
+    #[tokio::test]
+    async fn test_record_user_bytes_inserts_missing_entry_saturates_and_updates_profile() {
+        let (signer, vk) = TokenSigner::generate();
+        let verifier = Arc::new(pproxy_core::TokenVerifier::new(vk));
+        let used_bytes = Arc::new(dashmap::DashMap::new());
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(crate::usage::UsageManager::new(
+            dir.path().join("gate_usage.json"),
+            1,
+            used_bytes.clone(),
+        ));
+        manager.load_or_init();
+
+        // 1. 初始为空（管理员未走 quota_limit 建桶），record_user_bytes 自动建桶并汇入 UsageManager
+        assert!(used_bytes.get("usr_admin").is_none());
+        assert_eq!(crate::record_user_bytes(&used_bytes, "usr_admin", 12_345), 12_345);
+        assert_eq!(crate::record_user_bytes(&used_bytes, "usr_admin", 67_890), 80_235);
+        assert_eq!(manager.total_used_bytes(), 80_235);
+
+        // 2. 验证 /api/user/profile（管理员视角）正确反映管理员自身已记账的流量
+        let cfg = Arc::new(ServerConfig {
+            tunnel_token_hash: "".into(),
+            proxy_secret: "sec".into(),
+            client: reqwest::Client::new(),
+            verifier: Some(verifier),
+            legacy_verifiers: Vec::new(),
+            user_active_conns: Arc::new(dashmap::DashMap::new()),
+            user_used_bytes: used_bytes.clone(),
+            revoked_tokens: Arc::new(dashmap::DashSet::new()),
+            gate_admin_token: "test-admin".into(),
+            usage_manager: Some(manager.clone()),
+            short_links: std::sync::Arc::new(crate::shortlink::ShortLinkStore::in_memory()),
+        });
+        let app = build_router(cfg);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let admin_claims = UserTokenClaims {
+            jti: "jti-admin-rec".into(),
+            sub: "usr_admin".into(),
+            name: "admin".into(),
+            quota_bytes: 1,
+            lease_bytes: 1,
+            exp: now + 3600,
+            iat: now,
+            max_conns: 8,
+            role: "admin".into(),
+        };
+        let token = signer.sign_token(&admin_claims).unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/user/profile")
+                    .header("Authorization", format!("Bearer {}", token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["user"]["status"], "active");
+        assert_eq!(json["user"]["used_bytes"], 80_235);
+
+        // 3. 账单滚动清理条目后，活跃长连接继续写入能重新建桶不丢账
+        used_bytes.remove("usr_admin");
+        assert_eq!(crate::record_user_bytes(&used_bytes, "usr_admin", 512), 512);
+        assert_eq!(manager.total_used_bytes(), 512);
+
+        // 4. u64::MAX 饱和累加边界（不 panic、不回绕）
+        used_bytes.insert("usr_max".into(), std::sync::atomic::AtomicU64::new(u64::MAX - 10));
+        assert_eq!(crate::record_user_bytes(&used_bytes, "usr_max", 100), u64::MAX);
+        assert_eq!(crate::record_user_bytes(&used_bytes, "usr_max", 100), u64::MAX);
+    }
+
+    /// 端到端 /ws 中继回归：管理员令牌经真实 WebSocket 双向中继（relay_ws_tcp）收发数据，
+    /// 必须把上下行字节完整计入 user_used_bytes 并反映在 UsageManager 与 /api/user/profile。
+    #[tokio::test]
+    async fn test_ws_admin_traffic_is_metered_end_to_end() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use axum::routing::get;
+        use futures_util::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn ws_masked_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+            assert!(payload.len() < 126);
+            let mask = [0x12u8, 0x34, 0x56, 0x78];
+            let mut out = Vec::with_capacity(6 + payload.len());
+            out.push(0x80 | opcode);
+            out.push(0x80 | (payload.len() as u8));
+            out.extend_from_slice(&mask);
+            for (i, b) in payload.iter().enumerate() {
+                out.push(b ^ mask[i & 3]);
+            }
+            out
+        }
+
+        async fn ws_read_frame(stream: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
+            let mut hdr = [0u8; 2];
+            stream.read_exact(&mut hdr).await.unwrap();
+            let opcode = hdr[0] & 0x0f;
+            let len = (hdr[1] & 0x7f) as usize;
+            assert!(len < 126);
+            let mut data = vec![0u8; len];
+            stream.read_exact(&mut data).await.unwrap();
+            (opcode, data)
+        }
+
+        // 1. 启动本地 TCP echo 目标服务
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = echo_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    if n > 0 {
+                        let _ = sock.write_all(&buf[..n]).await;
+                    }
+                }
+            }
+        });
+
+        // 2. 构造带 UsageManager 的 ServerConfig（user_used_bytes 初始为空）
+        let (signer, vk) = TokenSigner::generate();
+        let verifier = Arc::new(pproxy_core::TokenVerifier::new(vk));
+        let used_bytes = Arc::new(dashmap::DashMap::new());
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(crate::usage::UsageManager::new(
+            dir.path().join("gate_usage.json"),
+            1,
+            used_bytes.clone(),
+        ));
+        manager.load_or_init();
+
+        let cfg = Arc::new(ServerConfig {
+            tunnel_token_hash: "".into(),
+            proxy_secret: "sec".into(),
+            client: reqwest::Client::new(),
+            verifier: Some(verifier),
+            legacy_verifiers: Vec::new(),
+            user_active_conns: Arc::new(dashmap::DashMap::new()),
+            user_used_bytes: used_bytes.clone(),
+            revoked_tokens: Arc::new(dashmap::DashSet::new()),
+            gate_admin_token: "test-admin".into(),
+            usage_manager: Some(manager.clone()),
+            short_links: std::sync::Arc::new(crate::shortlink::ShortLinkStore::in_memory()),
+        });
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let admin_claims = UserTokenClaims {
+            jti: "jti-ws-admin".into(),
+            sub: "usr_admin".into(),
+            name: "admin".into(),
+            quota_bytes: 1,
+            lease_bytes: 1,
+            exp: now + 3600,
+            iat: now,
+            max_conns: 8,
+            role: "admin".into(),
+        };
+        let token = signer.sign_token(&admin_claims).unwrap();
+
+        // 3. 启动测试 WS 路由，直接转入生产函数 crate::relay_ws_tcp
+        let cfg_ws = cfg.clone();
+        let claims_ws = admin_claims.clone();
+        let test_app = axum::Router::new().route(
+            "/test-ws",
+            get(move |ws: WebSocketUpgrade| {
+                let cfg_inner = cfg_ws.clone();
+                let claims_inner = claims_ws.clone();
+                async move {
+                    ws.on_upgrade(move |socket| async move {
+                        let (ws_tx, ws_rx) = socket.split();
+                        let tcp = tokio::net::TcpStream::connect(echo_addr).await.unwrap();
+                        crate::relay_ws_tcp(ws_tx, ws_rx, tcp, Some(claims_inner), cfg_inner).await;
+                    })
+                }
+            }),
+        );
+        let srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(srv_listener, test_app).await;
+        });
+
+        // 4. 建立真实 WebSocket 连接并发送 16 字节 Binary 帧、接收 16 字节 echo 回包
+        let mut ws = tokio::net::TcpStream::connect(srv_addr).await.unwrap();
+        let upgrade_req = format!(
+            "GET /test-ws HTTP/1.1\r\nHost: {srv_addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws.write_all(upgrade_req.as_bytes()).await.unwrap();
+        let mut resp_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !resp_buf.ends_with(b"\r\n\r\n") {
+            ws.read_exact(&mut byte).await.unwrap();
+            resp_buf.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&resp_buf).starts_with("HTTP/1.1 101"));
+
+        let payload = b"0123456789abcdef";
+        ws.write_all(&ws_masked_frame(0x2, payload)).await.unwrap();
+        let (echo_op, echo_data) = ws_read_frame(&mut ws).await;
+        assert_eq!(echo_op, 0x2);
+        assert_eq!(echo_data, payload);
+
+        let _ = ws.write_all(&ws_masked_frame(0x8, &[])).await;
+        drop(ws);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert_eq!(manager.total_used_bytes(), 32, "管理员 WS 上下行 16+16 字节必须完整入账");
+
+        // 5. 请求真实 /api/user/profile 确认返回 32 字节
+        let profile_app = build_router(cfg);
+        let resp = profile_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/user/profile")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["user"]["used_bytes"], 32);
+    }
 }
