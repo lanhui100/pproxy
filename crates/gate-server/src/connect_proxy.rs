@@ -292,12 +292,7 @@ impl Meter {
         let Some(uid) = self.uid.as_deref() else {
             return false;
         };
-        let entry = self
-            .cfg
-            .user_used_bytes
-            .entry(uid.to_string())
-            .or_insert_with(|| std::sync::atomic::AtomicU64::new(0));
-        let total = entry.fetch_add(n, Ordering::Relaxed) + n;
+        let total = crate::record_user_bytes(&self.cfg.user_used_bytes, uid, n);
         match self.quota {
             Some(quota) if total >= quota => {
                 tracing::warn!(uid = %uid, used = total, quota, "CONNECT quota exceeded in-flight, aborting relay");
