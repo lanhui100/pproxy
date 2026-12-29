@@ -225,17 +225,39 @@ interface ServerUserProfile {
   unlimited?: boolean
 }
 const serverUserProfile = ref<ServerUserProfile | null>(null)
+const profileStatus = ref<'idle' | 'loading' | 'ok' | 'error'>('idle')
+let profileReqSeq = 0
 
 async function refreshUserProfile(): Promise<void> {
-  if (!isTauri() || !userClaims.value) return
+  const claimsAtStart = userClaims.value
+  if (!isTauri() || !claimsAtStart) return
+  const seq = ++profileReqSeq
+  const expectedSub = claimsAtStart.sub
+  const expectedJti = claimsAtStart.jti
+  if (profileStatus.value === 'idle' || !serverUserProfile.value) {
+    profileStatus.value = 'loading'
+  }
+  const isStale = () =>
+    seq !== profileReqSeq ||
+    !userClaims.value ||
+    userClaims.value.sub !== expectedSub ||
+    userClaims.value.jti !== expectedJti
   try {
     const { invoke } = await import('@tauri-apps/api/core')
-    const res = (await invoke('proxy_user_profile')) as { ok: boolean; profile?: ServerUserProfile }
+    const res = (await invoke('proxy_user_profile')) as { ok: boolean; profile?: ServerUserProfile; error?: string }
+    if (isStale()) return
     if (res && res.ok && res.profile) {
       serverUserProfile.value = res.profile
+      profileStatus.value = 'ok'
+    } else if (!serverUserProfile.value) {
+      profileStatus.value = 'error'
     }
   } catch (e) {
     console.debug('Failed to query user profile from gateway:', e)
+    if (isStale()) return
+    if (!serverUserProfile.value) {
+      profileStatus.value = 'error'
+    }
   }
 }
 
@@ -256,7 +278,7 @@ const userQuotaDisplay = computed(() => {
   const deadline = new Date(deadlineTs * 1000)
   const isExpired = !unlimited && Date.now() > claims.exp * 1000
   const isQuotaExceeded =
-    !unlimited && (profile?.status === 'quota_exceeded' || (quota > 0 && used >= quota))
+    !unlimited && profile !== null && (profile.status === 'quota_exceeded' || (quota > 0 && used >= quota))
   return {
     sub: claims.sub,
     name: claims.name || claims.sub,
@@ -270,6 +292,8 @@ const userQuotaDisplay = computed(() => {
     daysLeft: unlimited ? (profile?.days_left ?? 0) : 0,
     isExpired,
     isQuotaExceeded,
+    synced: profile !== null,
+    syncStatus: profileStatus.value,
   }
 })
 
@@ -761,7 +785,13 @@ async function refreshStatus() {
     isConfigured.value = cfg.configured
 
     const tunnel = await loadTunnelConfig()
-    userClaims.value = tunnel.userClaims ?? null
+    const nextClaims = tunnel.userClaims ?? null
+    if (nextClaims?.sub !== userClaims.value?.sub || nextClaims?.jti !== userClaims.value?.jti) {
+      profileReqSeq++
+      serverUserProfile.value = null
+      profileStatus.value = 'idle'
+    }
+    userClaims.value = nextClaims
     if (userClaims.value) {
       void refreshUserProfile()
     }
@@ -801,6 +831,7 @@ async function toggleProxy() {
       }
       toast.success('智能加速已开启！')
       void runAllTests()
+      if (userClaims.value) void refreshUserProfile()
     }
   } catch (e: any) {
     // 失败回滚
@@ -1255,23 +1286,39 @@ async function submitImportOrChained() {
                 <span v-if="userQuotaDisplay.isExpired" class="text-rose-500 font-medium">已过期</span>
                 <span v-else-if="userQuotaDisplay.isQuotaExceeded" class="text-rose-500 font-medium">额度已耗尽</span>
               </span>
-              <span class="font-mono tabular-nums">
+              <span v-if="userQuotaDisplay.synced" class="font-mono tabular-nums">
                 {{ formatBytes(userQuotaDisplay.usedBytes) }} / {{ formatBytes(userQuotaDisplay.quotaBytes) }}
                 <span :class="['ml-1', Number(userQuotaDisplay.percent) > 90 ? 'text-rose-500 font-medium' : Number(userQuotaDisplay.percent) > 75 ? 'text-amber-500 font-medium' : 'text-foreground font-medium']">
                   ({{ userQuotaDisplay.percent }}%)
                 </span>
+              </span>
+              <span v-else-if="userQuotaDisplay.syncStatus === 'error'" role="status" aria-live="polite" class="inline-flex items-center gap-1.5 text-amber-600">
+                <span>配额同步失败</span>
+                <button
+                  type="button"
+                  @click="refreshUserProfile"
+                  class="underline hover:text-foreground cursor-pointer"
+                >
+                  重试
+                </button>
+              </span>
+              <span v-else class="font-mono tabular-nums text-muted-foreground/70">
+                同步中… / {{ formatBytes(userQuotaDisplay.quotaBytes) }}
               </span>
             </div>
             <div class="h-1.5 w-full rounded-full bg-muted overflow-hidden">
               <div
                 class="h-full rounded-full transition-all duration-500"
                 :class="[Number(userQuotaDisplay.percent) > 90 ? 'bg-rose-500' : Number(userQuotaDisplay.percent) > 75 ? 'bg-amber-500' : 'bg-primary']"
-                :style="{ width: `${Math.max(1, Math.min(100, Number(userQuotaDisplay.percent)))}%` }"
+                :style="{ width: userQuotaDisplay.synced ? `${Math.max(1, Math.min(100, Number(userQuotaDisplay.percent)))}%` : '0%' }"
               ></div>
             </div>
             <div class="flex items-center justify-between text-[10px] text-muted-foreground/75 pt-0.5">
-              <span v-if="userQuotaDisplay.unlimited">
+              <span v-if="userQuotaDisplay.unlimited && userQuotaDisplay.synced">
                 账单重置：{{ userQuotaDisplay.deadlineLabel }}（剩 {{ userQuotaDisplay.daysLeft }} 天）
+              </span>
+              <span v-else-if="userQuotaDisplay.unlimited">
+                账单重置：待同步
               </span>
               <span v-else>到期时间：{{ userQuotaDisplay.expStr }}</span>
               <span>最大并发：{{ userQuotaDisplay.maxConns }}</span>

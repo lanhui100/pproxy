@@ -895,7 +895,18 @@ async fn proxy_user_profile() -> serde_json::Value {
   let (eff_url, _) = tunnel_config_load();
   let gate_urls = eff_url.unwrap_or_else(|| DEFAULT_TUNNEL_URLS.to_string());
 
-  for raw_url in gate_urls.split(';') {
+  let client = match reqwest::Client::builder()
+    .no_proxy()
+    .timeout(std::time::Duration::from_secs(5))
+    .build()
+  {
+    Ok(c) => c,
+    Err(e) => {
+      return serde_json::json!({ "ok": false, "error": format!("http client init failed: {e}") });
+    }
+  };
+
+  for raw_url in gate_urls.split([',', ';', '\n']) {
     let raw_url = raw_url.trim();
     if raw_url.is_empty() { continue; }
     let http_base = if raw_url.starts_with("wss://") {
@@ -908,6 +919,7 @@ async fn proxy_user_profile() -> serde_json::Value {
     let base = match url::Url::parse(&http_base) {
       Ok(u) => {
         let host = u.host_str().unwrap_or_default();
+        if host.is_empty() { continue; }
         let port_str = u.port().map(|p| format!(":{}", p)).unwrap_or_default();
         format!("{}://{}{}", u.scheme(), host, port_str)
       }
@@ -915,10 +927,6 @@ async fn proxy_user_profile() -> serde_json::Value {
     };
 
     let profile_url = format!("{}/api/user/profile", base);
-    let client = reqwest::Client::builder()
-      .timeout(std::time::Duration::from_secs(3))
-      .build();
-    let Ok(client) = client else { continue; };
 
     if let Ok(resp) = client.get(&profile_url)
       .header("Authorization", format!("Bearer {}", token))

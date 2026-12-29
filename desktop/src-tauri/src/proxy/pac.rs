@@ -32,10 +32,15 @@ pub fn collect_bypass_hosts() -> BTreeSet<String> {
     };
     if let Ok(s) = std::fs::read_to_string(&tunnel_path) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
-            if let Some(u) = v.get("url").and_then(|x| x.as_str()) {
-                if let Ok(parsed) = url::Url::parse(u) {
-                    if let Some(h) = parsed.host_str() {
-                        set.insert(h.to_ascii_lowercase());
+            if let Some(raw_urls) = v.get("url").and_then(|x| x.as_str()) {
+                for u in raw_urls.split([',', ';', '\n']).map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Ok(parsed) = url::Url::parse(u) {
+                        if let Some(h) = parsed.host_str() {
+                            let clean = h.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+                            if !clean.is_empty() {
+                                set.insert(clean);
+                            }
+                        }
                     }
                 }
             }
@@ -52,6 +57,7 @@ pub fn collect_bypass_hosts() -> BTreeSet<String> {
     // 3. 核心服务端域名强保直连（防止 PAC/全局模式下绕行海外代理导致延迟与断联）
     set.insert("ponyjob.top".to_string());
     set.insert("searchxai.cn".to_string());
+    set.insert("rn.ponygo.fun".to_string());
     set
 }
 
