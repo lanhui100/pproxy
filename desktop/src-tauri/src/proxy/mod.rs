@@ -9,6 +9,7 @@
 //!
 //! 安全边界：仅绑回环；不解密任何 TLS；非白名单一律本机直连。
 
+pub mod autostart;
 pub mod engine;
 pub mod engine_tunnel;
 pub mod engine_upstream;

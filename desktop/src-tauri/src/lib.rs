@@ -10,78 +10,52 @@ static TRAY_MODE_GB_ITEM: OnceLock<tauri::menu::CheckMenuItem<tauri::Wry>> = Onc
 
 #[tauri::command]
 fn proxy_prepare_update_exit(app: tauri::AppHandle) -> Result<(), String> {
-  log::info!("proxy_prepare_update_exit: 准备更新退出，复原系统代理并清理单实例锁");
+  log::info!("proxy_prepare_update_exit: 准备更新退出，复原系统代理并停止局域网监听");
   // 0. 停掉 LAN CONNECT 监听（C4），避免更新过渡期残留监听任务
   abort_lan_listener_now();
   // 1. 复原系统代理，防止安装过渡期系统断网
   if let Err(e) = proxy_disable_inner(app) {
     log::warn!("proxy_prepare_update_exit: proxy_disable failed: {e}");
   }
-  // 2. 清理单实例锁，确保新版本安装后自启不会撞锁闪退
+  // 2. 清理历史旧版遗留的锁文件（新版已切至内核级单实例插件）
   let _ = std::fs::remove_file(data_dir().join("instance.lock"));
   Ok(())
 }
 
+#[tauri::command]
+fn app_autostart_get() -> Result<bool, String> {
+  Ok(proxy::autostart::resolve_auto_start_pref(&app_config_get()))
+}
+
+#[tauri::command]
+fn app_autostart_set(enabled: bool) -> Result<bool, String> {
+  proxy::autostart::set_registered(enabled)?;
+  app_config_set(serde_json::json!({ "auto_start": enabled }))?;
+  Ok(enabled)
+}
+
+/// 唤起并聚焦主窗口（用于正常启动与单实例二次点击唤醒）。
+fn show_main_window(app: &tauri::AppHandle) {
+  use tauri::Manager;
+  if let Some(w) = app.get_webview_window("main") {
+    let _ = w.show();
+    let _ = w.unminimize();
+    let _ = w.set_focus();
+  }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-  // ---- 单实例保护（严格基于 PID 存活性，严禁基于运行时间自毁锁文件）----
-  {
-    let lock_path = data_dir().join("instance.lock");
-    if let Some(parent) = lock_path.parent() {
-      let _ = std::fs::create_dir_all(parent);
-    }
-    {
-      let is_stale = match std::fs::metadata(&lock_path) {
-        Ok(_) => {
-          let pid_alive = std::fs::read_to_string(&lock_path)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .map(|pid| {
-              if pid == std::process::id() {
-                true
-              } else {
-                #[cfg(windows)]
-                {
-                  use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-                  use windows_sys::Win32::Foundation::CloseHandle;
-                  unsafe {
-                    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                    if !handle.is_null() {
-                      CloseHandle(handle);
-                      true
-                    } else {
-                      false
-                    }
-                  }
-                }
-                #[cfg(unix)]
-                {
-                  std::process::Command::new("kill").args(["-0", &pid.to_string()]).output().map(|o| o.status.success()).unwrap_or(false)
-                }
-                #[cfg(not(any(unix, windows)))]
-                { true }
-              }
-            })
-            .unwrap_or(false);
-          !pid_alive
-        }
-        Err(_) => false,
-      };
-      if is_stale {
-        let _ = std::fs::remove_file(&lock_path);
-      }
-      match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
-        Ok(mut f) => { use std::io::Write as _; let _ = writeln!(f, "{}", std::process::id()); }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-          eprintln!("another instance is running, exiting");
-          std::process::exit(0);
-        }
-        Err(_) => {}
-      }
-    }
-  }
+  // 清理历史旧版遗留的 instance.lock 文件（避免旧版与新版过渡期残留）
+  let _ = std::fs::remove_file(data_dir().join("instance.lock"));
+
   let ctx = tauri::generate_context!();
   let app = tauri::Builder::default()
+    // 内核级单实例保护（须置首位）：已有实例在后台/托盘运行时，再次双击或安装拉起直接唤醒主窗口到前台；
+    // 覆盖安装强杀进程后内核自动释放互斥量，不再出现旧锁残留导致新进程静默退出。
+    .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+      show_main_window(app);
+    }))
     .plugin(tauri_plugin_notification::init())
     .plugin(tauri_plugin_http::init())
     .plugin(tauri_plugin_process::init())
@@ -90,6 +64,12 @@ pub fn run() {
       use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
       use tauri::tray::TrayIconBuilder;
       use tauri::Emitter;
+      // 窗口默认 visible=false：开机 --autostart 静默驻留托盘零闪烁；其余正常启动立刻显示并聚焦主窗口
+      if !proxy::autostart::is_autostart_launch() {
+        show_main_window(app.handle());
+      }
+      // 同步开机自启注册表（默认开启，覆盖安装后同步最新 exe 路径）
+      proxy::autostart::sync_from_config(&app_config_get());
       // T3 重排：cleanup_stale(持久化还原) → init_watch_from_file → (engine.bind 成功后才 sysproxy::enable 在 proxy_enable 内) → broadcast → emit proxy-ready
       proxy::sysproxy::cleanup_stale();
       init_watch_from_file();
@@ -115,8 +95,7 @@ pub fn run() {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, ev| match ev.id.as_ref() {
           "show" => {
-            use tauri::Manager;
-            if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.unminimize(); let _ = w.set_focus(); }
+            show_main_window(app);
           }
           "proxy_toggle" => {
             let on = ENGINE_ON.load(AOrd::SeqCst);
@@ -131,18 +110,15 @@ pub fn run() {
           }
           "quit" => {
             if let Err(e) = proxy_disable_inner(app.clone()) { log::warn!("proxy_disable on quit failed: {e}"); }
-            let _ = std::fs::remove_file(data_dir().join("instance.lock"));
             app.exit(0);
           }
           _ => {}
         })
         .on_tray_icon_event(|tray, ev| {
           use tauri::tray::TrayIconEvent;
-          use tauri::Manager;
           let is_click = matches!(ev, TrayIconEvent::Click { button: tauri::tray::MouseButton::Left, .. } | TrayIconEvent::DoubleClick { button: tauri::tray::MouseButton::Left, .. });
           if is_click {
-            let app = tray.app_handle();
-            if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.unminimize(); let _ = w.set_focus(); }
+            show_main_window(tray.app_handle());
           }
         })
         .build(app)?;
@@ -209,6 +185,7 @@ pub fn run() {
       proxy_tunnel_get, proxy_tunnel_set_url, tunnel_token_save, tunnel_token_clear,
       tunnel_connect_code_import, tunnel_self_check, tunnel_config_set,
       proxy_auto_config_get, proxy_auto_config_set, app_config_get, app_config_set,
+      app_autostart_get, app_autostart_set,
       proxy_bypass_hosts,
       proxy_rescue, proxy_import_sync, proxy_mode_switch, proxy_get_current_config,
       proxy_traffic_stats, proxy_test_egress, proxy_test_site_via, proxy_test_site_local,
@@ -221,8 +198,8 @@ pub fn run() {
     .expect("error while building tauri application");
   app.run(|app_handle, event| {
     match event {
-      tauri::RunEvent::ExitRequested { .. } => { abort_lan_listener_now(); if let Err(e)=proxy_disable_inner(app_handle.clone()){log::warn!("ExitRequested disable failed: {e}");} let _=std::fs::remove_file(data_dir().join("instance.lock")); }
-      tauri::RunEvent::Exit => { abort_lan_listener_now(); let _ = proxy_disable_inner(app_handle.clone()); let _=std::fs::remove_file(data_dir().join("instance.lock")); }
+      tauri::RunEvent::ExitRequested { .. } => { abort_lan_listener_now(); if let Err(e)=proxy_disable_inner(app_handle.clone()){log::warn!("ExitRequested disable failed: {e}");} }
+      tauri::RunEvent::Exit => { abort_lan_listener_now(); let _ = proxy_disable_inner(app_handle.clone()); }
       _ => {}
     }
   });
