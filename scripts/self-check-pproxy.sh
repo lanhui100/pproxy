@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # pproxy 复发自检（2026-09-19 加固，ADR：compliant-egress-host-skips-cf-pool）
 #
-# 覆盖三类哨兵，任一硬失败非零退出（供 systemd timer / 告警消费）：
+# 覆盖四类哨兵，任一硬失败非零退出（供 systemd timer / 告警消费）：
 #   1. 端口归属：8899/8900 若被监听，必须属于 systemd 的 pproxy.service，
 #      绝不允许 nohup/裸起实例（P0-2 复发）。
 #   2. 合规出口计数：统计最近窗口内 `tunnel established host=...pooled=false`
@@ -10,6 +10,8 @@
 #   3. journal 哨兵：Address already in use（端口战争/循环崩溃）与
 #      no_compliant_egress（配置漂移 → 合规 host fail-closed）为硬失败；
 #      vercel collect failed 为已知 Hobby 降级，仅提示不置 FAIL。
+#   4. 集群成员配置：~/.pony/cluster.json 必须存在、权限 0600、JSON 合法且
+#      cluster_auth_key 非空（种子节点缺失会让集群大盘看不到对等节点）。
 #
 # 用法: bash scripts/self-check-pproxy.sh [--verbose]
 set -uo pipefail
@@ -75,6 +77,27 @@ done
 vc_hits=$(journalctl -u pproxy.service --since "${WINDOW_MIN} min ago" --no-pager 2>/dev/null | grep -c "vercel collect failed" || true)
 if [ "$vc_hits" -gt 0 ]; then
     echo "WARN: 近 ${WINDOW_MIN}min vercel collect failed ${vc_hits} 次（Hobby 采集降级，Vercel 用量不可观测）"
+fi
+
+# ---- 4. 集群成员配置 ----
+# 种子节点执行 token-create 后自身必须是集群成员；cluster.json 缺失、权限不是 0600、
+# JSON 非法或 cluster_auth_key 为空，都会让集群大盘看不到对等节点。
+CLUSTER_JSON="${HOME:-/home/dm}/.pony/cluster.json"
+if [ ! -f "$CLUSTER_JSON" ]; then
+    echo "FAIL: 缺少集群成员配置 $CLUSTER_JSON（种子节点也必须有，见 docs/ops/DEPLOY.md 多机分布式集群组网）"
+    FAIL=1
+else
+    mode=$(stat -c '%a' "$CLUSTER_JSON" 2>/dev/null || echo '')
+    if [ "$mode" != "600" ]; then
+        echo "FAIL: $CLUSTER_JSON 权限为 ${mode:-未知}，必须为 600"
+        FAIL=1
+    fi
+    if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if str(d.get("cluster_auth_key","")).strip() else 1)' "$CLUSTER_JSON" 2>/dev/null; then
+        [ "$VERBOSE" = 1 ] && echo "OK  : $CLUSTER_JSON (0600, cluster_auth_key 已配置)"
+    else
+        echo "FAIL: $CLUSTER_JSON 不合法（cluster_auth_key 为空或 JSON 损坏）"
+        FAIL=1
+    fi
 fi
 
 if [ "$FAIL" -eq 0 ]; then

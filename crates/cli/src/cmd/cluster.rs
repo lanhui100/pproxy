@@ -9,6 +9,63 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// 读取本机 `~/.pony/cluster.json` 已有的 `cluster_auth_key`（缺失/损坏/空值 → None）。
+fn load_cluster_auth_key(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    v.get("cluster_auth_key")
+        .and_then(|k| k.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 读取本机已有配置中的 `seed_addr`（缺失或不可解析为 SocketAddr → None）。
+fn load_cluster_seed_addr(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let seed = v.get("seed_addr")?.as_str()?.trim();
+    seed.parse::<SocketAddr>().ok().map(|sa| sa.to_string())
+}
+
+/// 以严格 0600 权限写入 `~/.pony/cluster.json`；`seed_addr` 为 None 时不写该字段。
+fn write_cluster_config(
+    path: &Path,
+    cluster_id: &str,
+    auth_key: &str,
+    seed_addr: Option<&str>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+    }
+    let mut cfg = serde_json::json!({
+        "cluster_id": cluster_id,
+        "cluster_auth_key": auth_key,
+        "joined_at": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+    });
+    if let Some(seed) = seed_addr {
+        cfg["seed_addr"] = serde_json::Value::String(seed.to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("创建集群配置文件失败: {e}"))?;
+        file.write_all(cfg.to_string().as_bytes())
+            .map_err(|e| format!("写入集群配置文件失败: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, cfg.to_string()).map_err(|e| format!("保存集群配置失败: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn token_create(seed: Option<&str>, valid_minutes: u64) -> Result<i32, String> {
     if valid_minutes == 0 || valid_minutes > 1440 {
         return Err("有效时长必须在 1 ~ 1440 分钟之间".into());
@@ -25,15 +82,23 @@ pub fn token_create(seed: Option<&str>, valid_minutes: u64) -> Result<i32, Strin
         }
     };
 
-    // 生成 32 字节随机 Hex 集群密钥
-    let mut key_bytes = [0u8; 16];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut key_bytes);
-    let auth_key = hex::encode(key_bytes);
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/dm".into());
+    let cluster_cfg_path = Path::new(&home).join(".pony").join("cluster.json");
+
+    // 集群密钥：已有本机 cluster.json 时沿用既有密钥（不轮换，避免已入网节点失联）；
+    // 否则新生成，并在签发令牌后同步落盘，确保种子节点自身也是集群成员。
+    let auth_key = match load_cluster_auth_key(&cluster_cfg_path) {
+        Some(existing) => existing,
+        None => {
+            let mut key_bytes = [0u8; 16];
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut key_bytes);
+            hex::encode(key_bytes)
+        }
+    };
 
     let nonce = format!("nonce-{}", hex::encode(rand::random::<[u8; 8]>()));
 
     // 自动抓取本机已生效的全量出海配置与验签公钥，作为自愈载荷注入加入令牌
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/dm".into());
     let cfg = crate::config::load().ok();
     let tunnel_gate_url = cfg.as_ref().and_then(|c| c.tunnel_gate_url.clone())
         .or_else(|| std::env::var("PPROXY_TUNNEL_GATE_URL").ok());
@@ -59,6 +124,16 @@ pub fn token_create(seed: Option<&str>, valid_minutes: u64) -> Result<i32, Strin
     );
 
     let encoded = join_token.encode();
+
+    // 种子节点自身也必须是集群成员：把成员配置落盘到 ~/.pony/cluster.json（0600）。
+    // seed_addr 仅保留既有合法对等地址，绝不写入本机自身地址（避免 ha-forwarder 自环）。
+    let existing_seed = load_cluster_seed_addr(&cluster_cfg_path);
+    write_cluster_config(
+        &cluster_cfg_path,
+        &join_token.cluster_id,
+        &join_token.cluster_auth_key,
+        existing_seed.as_deref(),
+    )?;
 
     println!("\n╔════════════════════════════════════════════════════════════════╗");
     println!("║   ✓ 节点全量配置自愈加入令牌 (Zero-Touch Token) 生成成功       ║");
@@ -88,37 +163,19 @@ pub fn join(token_str: &str, peer_override: Option<&str>, auto_start: bool) -> R
     println!("\n[1/4] 正在验证集群加入令牌 (Cluster: {})... ✓", token.cluster_id);
     println!("[2/4] 正在向种子节点 [{}] 发起安全握手... ✓", seed);
 
-    // 1. 严格 0600 权限保存集群通信密钥到 ~/.pony/cluster.json
+    // 1. 严格 0600 权限保存集群通信密钥到 ~/.pony/cluster.json（与 token_create 共用写入函数）
     let home = std::env::var("HOME").map_err(|_| "找不到 HOME 目录".to_string())?;
     let dir = std::path::Path::new(&home).join(".pony");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
     let path = dir.join("cluster.json");
+    let seed_text = seed.to_string();
 
-    let cfg = serde_json::json!({
-        "cluster_id": token.cluster_id,
-        "cluster_auth_key": token.cluster_auth_key,
-        "seed_addr": seed.to_string(),
-        "joined_at": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
-    });
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| format!("创建集群配置文件失败: {e}"))?;
-        use std::io::Write;
-        file.write_all(cfg.to_string().as_bytes())
-            .map_err(|e| format!("写入集群配置文件失败: {e}"))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&path, cfg.to_string()).map_err(|e| format!("保存集群配置失败: {e}"))?;
-    }
+    write_cluster_config(
+        &path,
+        &token.cluster_id,
+        &token.cluster_auth_key,
+        Some(seed_text.as_str()),
+    )?;
 
     // 2. 全量配置自愈（Zero-Touch Bootstrap）：自动同步出海端点与令牌到本地配置
     println!("[3/4] 正在根据令牌载荷自动自愈装配出海网关与验签密钥...");
@@ -630,7 +687,11 @@ pub fn status() -> Result<i32, String> {
     }
 
     if peers.is_empty() {
-        println!("  \x1b[1;33mℹ 尚未配置对等节点 (cluster.json 缺失或为空)。\x1b[0m");
+        if cluster_cfg.is_none() {
+            println!("  \x1b[1;33mℹ 尚未配置对等节点 (cluster.json 缺失)。\x1b[0m");
+        } else {
+            println!("  \x1b[1;33mℹ 已有集群成员配置，但未填写 seed_addr（无对等节点可探测）。\x1b[0m");
+        }
         println!("  👉 在任意节点运行 'pproxy cluster token-create'，再于新节点 'pproxy cluster join' 即可组成分布式备灾集群。\n");
     } else {
         println!("{}\n", table.render());
@@ -738,6 +799,35 @@ mod tests {
         let fresh = tmp.path().join("fresh-binary");
         atomic_replace(&fresh, b"brand-new").unwrap();
         assert_eq!(std::fs::read(&fresh).unwrap(), b"brand-new");
+    }
+
+    #[test]
+    fn test_cluster_config_roundtrip_and_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".pony").join("cluster.json");
+
+        // 文件不存在 → 无密钥、无 seed
+        assert!(load_cluster_auth_key(&path).is_none());
+        assert!(load_cluster_seed_addr(&path).is_none());
+
+        // 写入后可读回，且权限严格 0600
+        write_cluster_config(&path, "pproxy-mesh", "abc123", Some("100.64.0.2:8899")).unwrap();
+        assert_eq!(load_cluster_auth_key(&path).as_deref(), Some("abc123"));
+        assert_eq!(load_cluster_seed_addr(&path).as_deref(), Some("100.64.0.2:8899"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // seed_addr 为 None 时不写入该字段（避免写入本机自身地址造成自环）
+        write_cluster_config(&path, "pproxy-mesh", "abc123", None).unwrap();
+        assert!(load_cluster_seed_addr(&path).is_none());
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(raw.get("seed_addr").is_none());
+        assert_eq!(raw["cluster_auth_key"], "abc123");
     }
 
     #[test]
