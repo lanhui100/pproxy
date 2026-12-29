@@ -1717,34 +1717,14 @@ fn today_str() -> String { chrono::Local::now().format("%Y-%m-%d").to_string() }
 
 fn current_hour_str() -> String { chrono::Local::now().format("%Y-%m-%d %H:00").to_string() }
 
-/// 合并引擎原子计数增量，返回当日 + 累计 + 历史快照（不碰磁盘）。
-fn traffic_snapshot() -> TrafficPersist {
-    use std::sync::atomic::Ordering::Relaxed;
-    let cur = {
-        let s = get_or_init_engine_stats();
-        (
-            s.cf_up.load(Relaxed),
-            s.cf_down.load(Relaxed),
-            s.cf_reqs.load(Relaxed),
-            s.vercel_up.load(Relaxed),
-            s.vercel_down.load(Relaxed),
-            s.vercel_reqs.load(Relaxed),
-            s.rn_up.load(Relaxed),
-            s.rn_down.load(Relaxed),
-            s.rn_reqs.load(Relaxed),
-            s.upstream_up.load(Relaxed),
-            s.upstream_down.load(Relaxed),
-            s.upstream_reqs.load(Relaxed),
-        )
-    };
-    let mut guard = TRAFFIC_STATE.lock().unwrap_or_else(|p| p.into_inner());
-    let mut st = guard.take().unwrap_or_else(|| {
-        std::fs::read_to_string(traffic_path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<TrafficPersist>(&s).ok())
-            .unwrap_or_default()
-    });
-    let today = today_str();
+/// 纯函数核心：把引擎原子计数 `cur` 相对基线 `base` 的增量合并进 `st`。
+fn merge_traffic_snapshot(
+    st: &mut TrafficPersist,
+    base: &mut Option<TrafficRawCounters>,
+    cur: TrafficRawCounters,
+    today: &str,
+    cur_hour: &str,
+) {
     if st.date != today {
         // rollover：把旧今日归档（有内容才归档），仅保留最近 6 个已结束天
         if !st.date.is_empty()
@@ -1765,17 +1745,16 @@ fn traffic_snapshot() -> TrafficPersist {
                 st.history.drain(0..keep);
             }
         }
-        st.date = today;
+        st.date = today.to_string();
         st.today_cf = EgressBucket::default();
         st.today_vercel = EgressBucket::default();
         st.today_rn = EgressBucket::default();
         st.today_upstream = EgressBucket::default();
     }
 
-    let cur_hour = current_hour_str();
-    if st.hourly.last().map(|h| &h.hour) != Some(&cur_hour) {
+    if st.hourly.last().map(|h| h.hour.as_str()) != Some(cur_hour) {
         st.hourly.push(HourEntry {
-            hour: cur_hour,
+            hour: cur_hour.to_string(),
             cf: EgressBucket::default(),
             vercel: EgressBucket::default(),
             rn: EgressBucket::default(),
@@ -1787,8 +1766,9 @@ fn traffic_snapshot() -> TrafficPersist {
         }
     }
 
-    let mut base = TRAFFIC_BASE.lock().unwrap_or_else(|p| p.into_inner());
-    let b = base.unwrap_or(cur);
+    // 进程内 ENGINE_STATS 恒从 0 累加，首次快照前尚未并入持久化账本的增量就是 cur 本身，
+    // 必须以全 0 为初值（unwrap_or_default），否则启动早期（含托盘静默自启首 60s）流量会被直接吞掉。
+    let b = base.unwrap_or_default();
     let d = (
         cur.0.saturating_sub(b.0),
         cur.1.saturating_sub(b.1),
@@ -1804,48 +1784,96 @@ fn traffic_snapshot() -> TrafficPersist {
         cur.11.saturating_sub(b.11),
     );
     if d != (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) {
-        st.today_cf.up += d.0;
-        st.today_cf.down += d.1;
-        st.today_cf.reqs += d.2;
-        st.today_vercel.up += d.3;
-        st.today_vercel.down += d.4;
-        st.today_vercel.reqs += d.5;
-        st.today_rn.up += d.6;
-        st.today_rn.down += d.7;
-        st.today_rn.reqs += d.8;
-        st.today_upstream.up += d.9;
-        st.today_upstream.down += d.10;
-        st.today_upstream.reqs += d.11;
+        st.today_cf.up = st.today_cf.up.saturating_add(d.0);
+        st.today_cf.down = st.today_cf.down.saturating_add(d.1);
+        st.today_cf.reqs = st.today_cf.reqs.saturating_add(d.2);
+        st.today_vercel.up = st.today_vercel.up.saturating_add(d.3);
+        st.today_vercel.down = st.today_vercel.down.saturating_add(d.4);
+        st.today_vercel.reqs = st.today_vercel.reqs.saturating_add(d.5);
+        st.today_rn.up = st.today_rn.up.saturating_add(d.6);
+        st.today_rn.down = st.today_rn.down.saturating_add(d.7);
+        st.today_rn.reqs = st.today_rn.reqs.saturating_add(d.8);
+        st.today_upstream.up = st.today_upstream.up.saturating_add(d.9);
+        st.today_upstream.down = st.today_upstream.down.saturating_add(d.10);
+        st.today_upstream.reqs = st.today_upstream.reqs.saturating_add(d.11);
 
-        st.total_cf.up += d.0;
-        st.total_cf.down += d.1;
-        st.total_cf.reqs += d.2;
-        st.total_vercel.up += d.3;
-        st.total_vercel.down += d.4;
-        st.total_vercel.reqs += d.5;
-        st.total_rn.up += d.6;
-        st.total_rn.down += d.7;
-        st.total_rn.reqs += d.8;
-        st.total_upstream.up += d.9;
-        st.total_upstream.down += d.10;
-        st.total_upstream.reqs += d.11;
+        st.total_cf.up = st.total_cf.up.saturating_add(d.0);
+        st.total_cf.down = st.total_cf.down.saturating_add(d.1);
+        st.total_cf.reqs = st.total_cf.reqs.saturating_add(d.2);
+        st.total_vercel.up = st.total_vercel.up.saturating_add(d.3);
+        st.total_vercel.down = st.total_vercel.down.saturating_add(d.4);
+        st.total_vercel.reqs = st.total_vercel.reqs.saturating_add(d.5);
+        st.total_rn.up = st.total_rn.up.saturating_add(d.6);
+        st.total_rn.down = st.total_rn.down.saturating_add(d.7);
+        st.total_rn.reqs = st.total_rn.reqs.saturating_add(d.8);
+        st.total_upstream.up = st.total_upstream.up.saturating_add(d.9);
+        st.total_upstream.down = st.total_upstream.down.saturating_add(d.10);
+        st.total_upstream.reqs = st.total_upstream.reqs.saturating_add(d.11);
 
         if let Some(last_h) = st.hourly.last_mut() {
-            last_h.cf.up += d.0;
-            last_h.cf.down += d.1;
-            last_h.cf.reqs += d.2;
-            last_h.vercel.up += d.3;
-            last_h.vercel.down += d.4;
-            last_h.vercel.reqs += d.5;
-            last_h.rn.up += d.6;
-            last_h.rn.down += d.7;
-            last_h.rn.reqs += d.8;
-            last_h.upstream.up += d.9;
-            last_h.upstream.down += d.10;
-            last_h.upstream.reqs += d.11;
+            last_h.cf.up = last_h.cf.up.saturating_add(d.0);
+            last_h.cf.down = last_h.cf.down.saturating_add(d.1);
+            last_h.cf.reqs = last_h.cf.reqs.saturating_add(d.2);
+            last_h.vercel.up = last_h.vercel.up.saturating_add(d.3);
+            last_h.vercel.down = last_h.vercel.down.saturating_add(d.4);
+            last_h.vercel.reqs = last_h.vercel.reqs.saturating_add(d.5);
+            last_h.rn.up = last_h.rn.up.saturating_add(d.6);
+            last_h.rn.down = last_h.rn.down.saturating_add(d.7);
+            last_h.rn.reqs = last_h.rn.reqs.saturating_add(d.8);
+            last_h.upstream.up = last_h.upstream.up.saturating_add(d.9);
+            last_h.upstream.down = last_h.upstream.down.saturating_add(d.10);
+            last_h.upstream.reqs = last_h.upstream.reqs.saturating_add(d.11);
         }
     }
-    *base = Some(cur);
+    // 基线按字段单调不降，防止外部传入过期快照导致基线回退与重复计入
+    *base = Some((
+        cur.0.max(b.0),
+        cur.1.max(b.1),
+        cur.2.max(b.2),
+        cur.3.max(b.3),
+        cur.4.max(b.4),
+        cur.5.max(b.5),
+        cur.6.max(b.6),
+        cur.7.max(b.7),
+        cur.8.max(b.8),
+        cur.9.max(b.9),
+        cur.10.max(b.10),
+        cur.11.max(b.11),
+    ));
+}
+
+/// 合并引擎原子计数增量，返回当日 + 累计 + 历史快照（不碰磁盘）。
+fn traffic_snapshot() -> TrafficPersist {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut guard = TRAFFIC_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut st = guard.take().unwrap_or_else(|| {
+        std::fs::read_to_string(traffic_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<TrafficPersist>(&s).ok())
+            .unwrap_or_default()
+    });
+    let mut base = TRAFFIC_BASE.lock().unwrap_or_else(|p| p.into_inner());
+    // 在持有 TRAFFIC_STATE + TRAFFIC_BASE 锁后再读取 ENGINE_STATS，确保并发采样严格串行
+    let cur = {
+        let s = get_or_init_engine_stats();
+        (
+            s.cf_up.load(Relaxed),
+            s.cf_down.load(Relaxed),
+            s.cf_reqs.load(Relaxed),
+            s.vercel_up.load(Relaxed),
+            s.vercel_down.load(Relaxed),
+            s.vercel_reqs.load(Relaxed),
+            s.rn_up.load(Relaxed),
+            s.rn_down.load(Relaxed),
+            s.rn_reqs.load(Relaxed),
+            s.upstream_up.load(Relaxed),
+            s.upstream_down.load(Relaxed),
+            s.upstream_reqs.load(Relaxed),
+        )
+    };
+    let today = today_str();
+    let cur_hour = current_hour_str();
+    merge_traffic_snapshot(&mut st, &mut base, cur, &today, &cur_hour);
     let snap = st.clone();
     *guard = Some(st);
     snap
@@ -3161,5 +3189,63 @@ mod tests {
         let svg = qr.unwrap();
         assert!(svg.contains("<svg"));
         assert!(svg.contains("</svg>"));
+    }
+
+    #[test]
+    fn traffic_snapshot_preserves_early_startup_traffic_without_double_counting() {
+        let mut st = TrafficPersist {
+            date: "2026-12-29".to_string(),
+            today_cf: EgressBucket { up: 10, down: 20, reqs: 1 },
+            total_cf: EgressBucket { up: 10, down: 20, reqs: 1 },
+            today_rn: EgressBucket { up: 50, down: 60, reqs: 2 },
+            total_rn: EgressBucket { up: 150, down: 160, reqs: 5 },
+            hourly: vec![HourEntry {
+                hour: "2026-12-29 10:00".to_string(),
+                cf: EgressBucket { up: 10, down: 20, reqs: 1 },
+                vercel: EgressBucket::default(),
+                rn: EgressBucket { up: 50, down: 60, reqs: 2 },
+                upstream: EgressBucket::default(),
+            }],
+            ..TrafficPersist::default()
+        };
+        let mut base: Option<TrafficRawCounters> = None;
+        let startup_cur: TrafficRawCounters = (100, 200, 1, 300, 400, 2, 500, 600, 3, 700, 800, 4);
+
+        // 1. 首次快照：在已有持久化账本基础上完整合入全部 4 个出口的启动早期流量
+        merge_traffic_snapshot(&mut st, &mut base, startup_cur, "2026-12-29", "2026-12-29 10:00");
+        assert_eq!((st.today_cf.up, st.today_cf.down, st.today_cf.reqs), (110, 220, 2));
+        assert_eq!((st.total_cf.up, st.total_cf.down, st.total_cf.reqs), (110, 220, 2));
+        assert_eq!((st.today_vercel.up, st.today_vercel.down, st.today_vercel.reqs), (300, 400, 2));
+        assert_eq!((st.total_vercel.up, st.total_vercel.down, st.total_vercel.reqs), (300, 400, 2));
+        assert_eq!((st.today_rn.up, st.today_rn.down, st.today_rn.reqs), (550, 660, 5));
+        assert_eq!((st.total_rn.up, st.total_rn.down, st.total_rn.reqs), (650, 760, 8));
+        assert_eq!((st.today_upstream.up, st.today_upstream.down, st.today_upstream.reqs), (700, 800, 4));
+        assert_eq!((st.total_upstream.up, st.total_upstream.down, st.total_upstream.reqs), (700, 800, 4));
+        let h = st.hourly.last().unwrap();
+        assert_eq!((h.cf.up, h.vercel.down, h.rn.down, h.upstream.reqs), (110, 400, 660, 4));
+
+        // 2. 相同 cur 再次快照不应重复累加
+        merge_traffic_snapshot(&mut st, &mut base, startup_cur, "2026-12-29", "2026-12-29 10:00");
+        assert_eq!(st.today_rn.up, 550);
+        assert_eq!(st.total_rn.down, 760);
+
+        // 3. 后续正向增量只累加差值
+        let next_cur: TrafficRawCounters = (120, 230, 2, 310, 420, 3, 550, 660, 4, 710, 820, 5);
+        merge_traffic_snapshot(&mut st, &mut base, next_cur, "2026-12-29", "2026-12-29 10:00");
+        assert_eq!((st.today_cf.up, st.today_cf.down, st.today_cf.reqs), (130, 250, 3));
+        assert_eq!((st.today_vercel.up, st.today_vercel.down, st.today_vercel.reqs), (310, 420, 3));
+        assert_eq!((st.today_rn.up, st.today_rn.down, st.today_rn.reqs), (600, 720, 6));
+        assert_eq!((st.today_upstream.up, st.today_upstream.down, st.today_upstream.reqs), (710, 820, 5));
+
+        // 4. 传入过期 cur < base 不重复累加且不回退基线
+        merge_traffic_snapshot(&mut st, &mut base, startup_cur, "2026-12-29", "2026-12-29 10:00");
+        assert_eq!(base, Some(next_cur));
+        assert_eq!(st.today_rn.up, 600);
+
+        // 5. 过期快照之后的再增长仅累加相对 next_cur 的增量
+        let third_cur: TrafficRawCounters = (120, 230, 2, 310, 420, 3, 560, 670, 5, 710, 820, 5);
+        merge_traffic_snapshot(&mut st, &mut base, third_cur, "2026-12-29", "2026-12-29 10:00");
+        assert_eq!((st.today_rn.up, st.today_rn.down, st.today_rn.reqs), (610, 730, 7));
+        assert_eq!((st.total_rn.up, st.total_rn.down, st.total_rn.reqs), (710, 830, 10));
     }
 }
