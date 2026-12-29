@@ -1,6 +1,6 @@
 [package]
 name = "pony-desktop"
-version = "0.3.71"
+version = "0.3.72"
 description = "pony proxy 桌面管理端"
 authors = ["dm"]
 license = ""

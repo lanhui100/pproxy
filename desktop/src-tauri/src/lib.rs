@@ -34,6 +34,25 @@ fn app_autostart_set(enabled: bool) -> Result<bool, String> {
   Ok(enabled)
 }
 
+/// 按当前系统托盘 DPI（Windows SM_CXSMICON）选取像素级匹配的 RGBA 图标，
+/// 避免直接把 512x512 窗口主图标交给 Windows GDI 缩放导致托盘模糊。
+fn load_tray_icon() -> tauri::image::Image<'static> {
+  #[cfg(windows)]
+  let target_px: i32 = unsafe {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+    GetSystemMetrics(SM_CXSMICON)
+  };
+  #[cfg(not(windows))]
+  let target_px: i32 = 32;
+
+  match target_px {
+    1..=16 => tauri::image::Image::new(include_bytes!("../icons/tray-16.rgba"), 16, 16),
+    17..=20 => tauri::image::Image::new(include_bytes!("../icons/tray-20.rgba"), 20, 20),
+    21..=24 => tauri::image::Image::new(include_bytes!("../icons/tray-24.rgba"), 24, 24),
+    _ => tauri::image::Image::new(include_bytes!("../icons/tray-32.rgba"), 32, 32),
+  }
+}
+
 /// 唤起并聚焦主窗口（用于正常启动与单实例二次点击唤醒）。
 fn show_main_window(app: &tauri::AppHandle) {
   use tauri::Manager;
@@ -87,7 +106,7 @@ pub fn run() {
       let _ = TRAY_MODE_WL_ITEM.set(mode_wl.clone());
       let _ = TRAY_MODE_GB_ITEM.set(mode_gb.clone());
 
-      let icon = app.default_window_icon().cloned().expect("window icon");
+      let icon = load_tray_icon();
       TrayIconBuilder::with_id("main")
         .icon(icon)
         .tooltip("Pony Proxy")
