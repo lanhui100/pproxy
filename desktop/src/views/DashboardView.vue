@@ -29,7 +29,7 @@ import {
   SPEED_WAVEFORM_SLOTS,
   type SpeedSample,
 } from '@/lib/speedTracker'
-import { buildMergedUsageChart, formatBytes, localDateKey, localHourKey, quotaBarWidth } from '@/lib/usageChart'
+import { buildMergedUsageChart, formatBytes, localDateKey, localHourKey, quotaBarWidth, USAGE_CHART_MIN_SCALE_BYTES } from '@/lib/usageChart'
 import { isConfigured, setAppConfigured, refreshAppConfigured } from '@/composables/useAppConfig'
 
 const toast = useToast()
@@ -185,7 +185,7 @@ const activeUsageItems = computed(() => {
  * 极简合并用量图模型：无纵轴、无横线、紧凑间距、调用次数直观可见、合并实时网速波形
  */
 const mergedChart = computed(() => {
-  return buildMergedUsageChart(activeUsageItems.value, 320, 72)
+  return buildMergedUsageChart(activeUsageItems.value, 320, 72, USAGE_CHART_MIN_SCALE_BYTES)
 })
 
 const todayTotals = computed(() => {

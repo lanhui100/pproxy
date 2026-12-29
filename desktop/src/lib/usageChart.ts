@@ -109,6 +109,9 @@ export interface MergedUsageItem {
   upstreamBytes?: number
 }
 
+/** 首页用量柱图默认最小量程（1 MB），避免极小 KB 拨测/保活流量被放大为满格柱状 */
+export const USAGE_CHART_MIN_SCALE_BYTES = 1024 * 1024
+
 /**
  * 构建极简单柱（经典 CF 橙黄色）用量图模型（支持 7 日与 24 小时等不同维度）
  */
@@ -116,6 +119,7 @@ export function buildMergedUsageChart(
   items: MergedUsageItem[],
   W = 320,
   H = 72,
+  minScaleBytes = 1,
 ): MergedUsageChartModel {
   const T = 6 // 顶部微边距
   const B = 16 // 底部日期文字空间
@@ -128,7 +132,8 @@ export function buildMergedUsageChart(
     totalReqs: d.cfReq + d.vReq + (d.rnReq ?? 0) + (d.upstreamReq ?? 0),
   }))
 
-  const maxBytes = Math.max(1, ...totals.map((d) => d.totalBytes))
+  const floor = Number.isFinite(minScaleBytes) && minScaleBytes > 0 ? minScaleBytes : 1
+  const maxBytes = Math.max(floor, ...totals.map((d) => d.totalBytes))
   const n = Math.max(1, items.length)
 
   // 区分 7 日与 24 小时排版：项数多于 7 时紧凑排列，居中显示

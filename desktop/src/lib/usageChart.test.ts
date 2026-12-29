@@ -8,6 +8,7 @@ import {
   localHourKey,
   niceScale,
   quotaBarWidth,
+  USAGE_CHART_MIN_SCALE_BYTES,
 } from './usageChart'
 
 describe('niceScale', () => {
@@ -152,6 +153,23 @@ describe('buildMergedUsageChart', () => {
     expect(m.bars[23].bytes).toBe(23 * 1500)
     // 柱宽适应 24 根柱紧凑居中
     expect(m.bars[0].w).toBeLessThanOrEqual(6)
+  })
+
+  it('应用最小量程地板避免极小 KB 流量被放大成满格柱', () => {
+    const tiny = [
+      { date: '2026-08-31', label: '今天', cfReq: 1, vReq: 0, cfBytes: 5 * 1024, vBytes: 0 },
+    ]
+    const m = buildMergedUsageChart(tiny, 320, 72, USAGE_CHART_MIN_SCALE_BYTES)
+    expect(m.maxBytes).toBe(USAGE_CHART_MIN_SCALE_BYTES)
+    // 5 KB / 1 MB * 50 < 1 -> 按最小可见高度 2px 渲染，而非 50px 满格
+    expect(m.bars[0].h).toBe(2)
+
+    const big = [
+      { date: '2026-08-31', label: '今天', cfReq: 10, vReq: 0, cfBytes: 4 * 1024 * 1024, vBytes: 0 },
+    ]
+    const mBig = buildMergedUsageChart(big, 320, 72, USAGE_CHART_MIN_SCALE_BYTES)
+    expect(mBig.maxBytes).toBe(4 * 1024 * 1024)
+    expect(mBig.bars[0].h).toBe(50)
   })
 })
 

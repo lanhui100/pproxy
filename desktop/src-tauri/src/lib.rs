@@ -1611,7 +1611,7 @@ fn proxy_status() -> serde_json::Value {
 }
 async fn dial_via_proxy(proxy_addr: &str, host: &str, port: u16) -> std::io::Result<()> {
     let mut s = tokio::net::TcpStream::connect(proxy_addr).await?;
-    let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+    let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n{}: 1\r\n\r\n", proxy::engine::INTERNAL_PROBE_HEADER);
     s.write_all(req.as_bytes()).await?;
     let mut buf: Vec<u8> = Vec::with_capacity(128);
     let mut tmp = [0u8; 1024];
