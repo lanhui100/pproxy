@@ -28,7 +28,7 @@ import {
   generateSpeedWaveform,
   type SpeedSample,
 } from '@/lib/speedTracker'
-import { buildMergedUsageChart, formatBytes, localDateKey, localHourKey } from '@/lib/usageChart'
+import { buildMergedUsageChart, formatBytes, localDateKey, localHourKey, quotaBarWidth } from '@/lib/usageChart'
 import { isConfigured, setAppConfigured, refreshAppConfigured } from '@/composables/useAppConfig'
 
 const toast = useToast()
@@ -271,8 +271,9 @@ const userQuotaDisplay = computed(() => {
     ? (profile && profile.quota_bytes > 0 ? profile.quota_bytes : VPS_MONTHLY_LIMIT_BYTES)
     : claims.quota_bytes
   // 真相源：优先消费服务端网关实际累计的 used_bytes，未获取到时安全兜底 0，杜绝全机流量污染
-  const used = profile?.used_bytes ?? 0
-  const pct = quota > 0 ? Math.min(100, Math.max(0, (used / quota) * 100)) : 0
+  const used = Number.isFinite(profile?.used_bytes) ? Math.max(0, profile!.used_bytes) : 0
+  const rawPct = quota > 0 && Number.isFinite(quota) ? (used / quota) * 100 : 0
+  const pct = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, rawPct)) : 0
   // 管理员“到期时间”语义 = 下一次账单周期重置点（服务端下发 expire_at / days_left）
   const deadlineTs = unlimited && profile?.expire_at ? profile.expire_at : claims.exp
   const deadline = new Date(deadlineTs * 1000)
@@ -286,6 +287,7 @@ const userQuotaDisplay = computed(() => {
     quotaBytes: quota,
     maxConns: claims.max_conns,
     percent: pct.toFixed(1),
+    rawPercent: pct,
     unlimited,
     expStr: deadline.toLocaleDateString(),
     deadlineLabel: `${deadline.getMonth() + 1}月${deadline.getDate()}日`,
@@ -303,14 +305,17 @@ const vpsUsage = computed(() => {
   const totalRn = t?.total.rn
   const todayBytes = bucketBytes(todayRn)
   const todayReqs = todayRn?.requests ?? 0
-  const monthBytes = bucketBytes(totalRn)
-  const pct = Math.min(100, Math.max(0, (monthBytes / VPS_MONTHLY_LIMIT_BYTES) * 100))
+  const rawLocal = bucketBytes(totalRn)
+  const localTotalBytes = Number.isFinite(rawLocal) ? Math.max(0, rawLocal) : 0
+  const rawPct = (localTotalBytes / VPS_MONTHLY_LIMIT_BYTES) * 100
+  const pct = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, rawPct)) : 0
   return {
     todayBytes,
     todayReqs,
-    monthBytes,
+    localTotalBytes,
     monthLimitBytes: VPS_MONTHLY_LIMIT_BYTES,
     percent: pct.toFixed(2),
+    rawPercent: pct,
   }
 })
 
@@ -1310,7 +1315,7 @@ async function submitImportOrChained() {
               <div
                 class="h-full rounded-full transition-all duration-500"
                 :class="[Number(userQuotaDisplay.percent) > 90 ? 'bg-rose-500' : Number(userQuotaDisplay.percent) > 75 ? 'bg-amber-500' : 'bg-primary']"
-                :style="{ width: userQuotaDisplay.synced ? `${Math.max(1, Math.min(100, Number(userQuotaDisplay.percent)))}%` : '0%' }"
+                :style="{ width: userQuotaDisplay.synced ? quotaBarWidth(userQuotaDisplay.rawPercent) : '0%' }"
               ></div>
             </div>
             <div class="flex items-center justify-between text-[10px] text-muted-foreground/75 pt-0.5">
@@ -1325,12 +1330,12 @@ async function submitImportOrChained() {
             </div>
           </div>
 
-          <!-- VPS 月度用量指示（无用户令牌时回退展示默认 VPS 500GB） -->
+          <!-- 无用户令牌时的本机出口R累计参考（不伪装为服务端整机月度账单） -->
           <div v-else class="pt-3.5 space-y-1.5 text-xs">
             <div class="flex items-center justify-between text-[11px] text-muted-foreground">
-              <span>VPS月度用量</span>
+              <span title="未绑定多租户令牌，仅统计本机经出口R累计流量（不按账单日重置）">本机出口R累计</span>
               <span class="font-mono tabular-nums">
-                {{ formatBytes(vpsUsage.monthBytes) }} / 500GB
+                {{ formatBytes(vpsUsage.localTotalBytes) }} / 500 GB
                 <span :class="['ml-1', Number(vpsUsage.percent) > 80 ? 'text-amber-500 font-medium' : 'text-foreground font-medium']">
                   ({{ vpsUsage.percent }}%)
                 </span>
@@ -1338,8 +1343,9 @@ async function submitImportOrChained() {
             </div>
             <div class="h-1.5 w-full rounded-full bg-muted overflow-hidden">
               <div
-                class="h-full rounded-full bg-primary transition-all duration-500"
-                :style="{ width: `${Math.max(1, Number(vpsUsage.percent))}%` }"
+                class="h-full rounded-full transition-all duration-500"
+                :class="[Number(vpsUsage.percent) > 80 ? 'bg-amber-500' : 'bg-primary']"
+                :style="{ width: quotaBarWidth(vpsUsage.rawPercent) }"
               ></div>
             </div>
           </div>

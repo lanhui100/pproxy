@@ -195,3 +195,15 @@ export function buildMergedUsageChart(
     maxBytes,
   }
 }
+
+/**
+ * 计算配额/用量进度条 CSS 宽度百分比：
+ * - 0 或非法值严格返回 "0%"（不强制渲染 1% 假进度）
+ * - (0, 1) 的极小正用量保底 "1%" 以保持可见
+ * - >= 100 截断为 "100%"
+ */
+export function quotaBarWidth(percent: number): string {
+  if (!Number.isFinite(percent) || percent <= 0) return '0%'
+  const clamped = Math.min(100, Math.max(1, percent))
+  return `${parseFloat(clamped.toFixed(2))}%`
+}

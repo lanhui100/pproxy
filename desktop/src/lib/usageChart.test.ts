@@ -7,6 +7,7 @@ import {
   localDateKey,
   localHourKey,
   niceScale,
+  quotaBarWidth,
 } from './usageChart'
 
 describe('niceScale', () => {
@@ -154,3 +155,23 @@ describe('buildMergedUsageChart', () => {
   })
 })
 
+
+describe('quotaBarWidth', () => {
+  it('0 / -0 / 负值 / NaN / ±Infinity 严格返回 0%，极小正值保底 1%，超 100 截断为 100%', () => {
+    expect(quotaBarWidth(0)).toBe('0%')
+    expect(quotaBarWidth(-0)).toBe('0%')
+    expect(quotaBarWidth(-5)).toBe('0%')
+    expect(quotaBarWidth(NaN)).toBe('0%')
+    expect(quotaBarWidth(Infinity)).toBe('0%')
+    expect(quotaBarWidth(-Infinity)).toBe('0%')
+    expect(quotaBarWidth(1e-9)).toBe('1%')
+    expect(quotaBarWidth(0.04)).toBe('1%')
+    expect(quotaBarWidth(0.5)).toBe('1%')
+    expect(quotaBarWidth(0.999)).toBe('1%')
+    expect(quotaBarWidth(1)).toBe('1%')
+    expect(quotaBarWidth(12.5)).toBe('12.5%')
+    expect(quotaBarWidth(99.99)).toBe('99.99%')
+    expect(quotaBarWidth(100)).toBe('100%')
+    expect(quotaBarWidth(150)).toBe('100%')
+  })
+})
