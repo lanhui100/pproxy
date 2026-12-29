@@ -1098,9 +1098,9 @@ async function submitImportOrChained() {
     </div>
 
     <!-- 已配置：极简主界面 -->
-    <div v-else class="space-y-16">
+    <div v-else class="space-y-6 lg:space-y-7">
       <!-- 头部：主控在左侧空间居中，用量统计靠右收紧 -->
-      <div class="flex items-center justify-between gap-8 pt-4">
+      <div class="flex items-center justify-between gap-8 pt-1">
         <!-- 主控：圆形电源按钮 + 模式 switch + 弱化状态文字（在左侧可用空间中完全居中） -->
         <section class="flex-1 flex flex-col items-center justify-center">
           <button
@@ -1120,7 +1120,7 @@ async function submitImportOrChained() {
           </button>
 
           <!-- 加速模式 switch：智能 / 全局 -->
-          <div class="mt-5 inline-flex items-center rounded-full bg-muted p-1" role="group" aria-label="加速模式">
+          <div class="mt-3.5 inline-flex items-center rounded-full bg-muted p-1" role="group" aria-label="加速模式">
             <button
               @click="setProxyMode('whitelist')"
               :disabled="isSwitchingMode"
@@ -1151,7 +1151,7 @@ async function submitImportOrChained() {
             </button>
           </div>
 
-          <p class="mt-3 text-xs text-muted-foreground text-center">{{ statusText }}</p>
+          <p class="mt-2 text-xs text-muted-foreground text-center">{{ statusText }}</p>
         </section>
 
         <!-- 用量统计：极简合并单图（左上角请求/累计，右上角定宽高精实时速率） -->
@@ -1284,7 +1284,7 @@ async function submitImportOrChained() {
           </div>
 
           <!-- 用户专属配额指示（若接入了多租户令牌） -->
-          <div v-if="userQuotaDisplay" class="pt-3.5 space-y-1.5 text-xs">
+          <div v-if="userQuotaDisplay" class="pt-2 space-y-1 text-xs">
             <div class="flex items-center justify-between text-[11px] text-muted-foreground">
               <span class="flex items-center gap-1">
                 <span v-if="userQuotaDisplay.unlimited">VPS 月度用量（管理员 · 整机 500GB）</span>
@@ -1332,7 +1332,7 @@ async function submitImportOrChained() {
           </div>
 
           <!-- 无用户令牌时的本机出口R累计参考（不伪装为服务端整机月度账单） -->
-          <div v-else class="pt-3.5 space-y-1.5 text-xs">
+          <div v-else class="pt-2 space-y-1 text-xs">
             <div class="flex items-center justify-between text-[11px] text-muted-foreground">
               <span title="未绑定多租户令牌，仅统计本机经出口R累计流量（不按账单日重置）">本机出口R累计</span>
               <span class="font-mono tabular-nums">
@@ -1355,7 +1355,7 @@ async function submitImportOrChained() {
 
       <!-- 连接状态：普通用户仅显示 1 个“代理状态”，管理员显示全局 3 出口 -->
       <section class="space-y-1">
-        <div class="flex items-center justify-between mb-2">
+        <div class="flex items-center justify-between mb-1.5">
           <div class="flex items-center gap-2">
             <h3 class="text-sm font-semibold">连接状态</h3>
             <span v-if="isAdmin" class="rounded bg-primary/10 border border-primary/20 px-1.5 py-0.5 text-[10px] font-medium text-primary">
@@ -1490,7 +1490,7 @@ async function submitImportOrChained() {
       </section>
 
       <!-- 管理员专享：多节点分布式集群状态监控大盘 -->
-      <section v-if="isAdmin" class="space-y-3 pt-4 border-t border-border/30">
+      <section v-if="isAdmin" class="space-y-2.5 pt-3 border-t border-border/30">
         <div class="flex items-center justify-between">
           <div>
             <h3 class="text-sm font-semibold flex items-center gap-2">
