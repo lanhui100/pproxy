@@ -28,7 +28,7 @@ check_feed() {
   local version="" url_plat=""
   for attempt in 1 2 3; do
     if curl -fsSL -m 30 -o "$TMP/feed.json" "$url" 2>/dev/null; then
-      version="$(python3 -c "import json; d=json.load(open('$TMP/feed.json', encoding='utf-8')); print(d.get('version',''))" 2>/dev/null || true)"
+      version="$(python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('version',''))" < "$TMP/feed.json" 2>/dev/null || true)"
       [[ -n "$version" ]] && break
     fi
     echo "WARN [$label] $url 第 $attempt 次不可用/非 feed，5s 后重试" >&2
@@ -39,7 +39,7 @@ check_feed() {
   if [[ -n "$EXPECTED" && "$version" != "$EXPECTED" ]]; then
     fail "[$label] 版本 $version != 期望 $EXPECTED"
   fi
-  url_plat="$(python3 -c "import json; d=json.load(open('$TMP/feed.json', encoding='utf-8')); print(next(iter(d.get('platforms',{}).values()))['url'])" 2>/dev/null || true)"
+  url_plat="$(python3 -c "import json,sys; d=json.load(sys.stdin); print(next(iter(d.get('platforms',{}).values()))['url'])" < "$TMP/feed.json" 2>/dev/null || true)"
   [[ -n "$url_plat" ]] || fail "[$label] feed 缺少 platforms.*.url: $url"
   curl -fsSI -m 30 -o /dev/null "$url_plat" || fail "[$label] 产物 URL 不可达: $url_plat"
   echo "OK  [$label] 产物URL -> $url_plat"
