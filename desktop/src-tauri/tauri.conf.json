@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Pony Proxy",
-  "version": "0.3.68",
+  "version": "0.3.69",
   "identifier": "com.ponyjob.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -51,10 +51,8 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFBMzM1MTQ1NjZDNjE1RTAKUldUZ0ZjWm1SVkV6R3AxQWVtWmFOQW15NUtoTTR6Q3JXQ0hZZ1N5dVljN0tHaEsxQ2I5U3Q2WjgK",
       "endpoints": [
-        "https://github.com/lanhui100/pproxy/releases/latest/download/latest.json",
-        "https://dl.example.com/latest.json",
-        "https://access.example.com/dsk/latest.json",
-        "http://100.95.193.103:9000/pproxy-releases/dsk/latest.json"
+        "https://s3.ponyjob.top/pony-proxy/latest.json",
+        "https://github.com/lanhui100/pproxy/releases/latest/download/latest.json"
       ]
     }
   },

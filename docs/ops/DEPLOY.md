@@ -7,7 +7,7 @@
 | pony-server (pproxy-server) | systemd `pproxy.service` | dev 服务器 `/home/USER/pproxy/target/release/` |
 | CF Worker | `wrangler versions` 版本化灰度（见 §更新 CF Worker，**禁裸 `wrangler deploy`**） | Cloudflare（edge.example.com） |
 | Vercel 函数 | Vercel API（v13 deployments） | Vercel（vedge.example.com） |
-| 桌面分发（updater 主端点） | `scripts/publish-desktop-dist.sh` | Vercel 静态（dl.example.com，项目 pony-dsk） |
+| 桌面分发（updater 主端点） | `.github/workflows/desktop-release.yml` | MinIO S3 主选（`https://s3.ponyjob.top/pony-proxy/`）+ GitHub Releases 备选 |
 | 凭据 | `.secrets.env`（600） | 本地，不部署 |
 
 ## 开源部署清单（占位符与凭据）
@@ -35,6 +35,7 @@
 | `PROXY_SECRET` | CF Worker `wrangler secret put PROXY_SECRET`；Vercel env `PROXY_SECRET` | edge/vedge 共享上游密钥；缺失即 500 fail-closed |
 | `GATE_TUNNEL_TOKEN` → `TUNNEL_TOKEN_HASH` | CF Gate Worker `wrangler versions secret put TUNNEL_TOKEN_HASH` + `wrangler versions deploy <version-id>`（wrangler 4，旧 `secret put` 已被拒）；Vercel env `TUNNEL_TOKEN_HASH`（改后必须重新部署，改 env 不自动生效） | 隧道 Bearer 鉴权；`TUNNEL_TOKEN_HASH = sha256(GATE_TUNNEL_TOKEN)`（`printf '%s'` 取 hash，禁用 `echo`）；** live 双端（CF+Vercel）必须同源**（VPS 为遗留备选未部署，不计入）；两端均做 `trim().toLowerCase()` 归一化；轮换后须同步重录 |
 | `VERCEL_TOKEN` / `VERCEL_ORG_ID` / `VERCEL_PROJECT_ID_EDGE` / `VERCEL_PROJECT_ID_GATE` | GitHub Actions secrets | 供 `.github/workflows/deploy-vercel.yml` gitOps 部署 |
+| `MINIO_S3_ACCESS_KEY` / `MINIO_S3_SECRET_KEY` | GitHub Actions secrets | 供 `.github/workflows/desktop-release.yml` 将桌面安装包、`.sig` 与 `latest.json` 同步至 MinIO 桶 `pony-proxy`（`https://s3.ponyjob.top/pony-proxy/`）；preflight 缺失即失败 |
 
 ### 3. 可用环境变量覆盖的默认值（无需改代码）
 
@@ -223,27 +224,18 @@ curl -s -o /dev/null -w '%{http_code}\n' https://rn.ponygo.fun/clash   # 401（�
 
 ### 发桌面版（Windows，含自更新分发）
 ```bash
-# 1) 本机（Windows）构建：nsis + updater 签名
-#    签名私钥在 dev 主机 ~/.tauri/pony-desktop.key（公钥须与 tauri.conf.json 一致）
-cd desktop && pnpm tauri build
-# 2) GitHub Release 归档源（tag desktop-vX.Y.Z；gh 已认证）：
-#    上传产物 *_x64-setup.exe / .sig / latest.json
-#    latest.json 的 platforms.*.url 指向 https://dl.example.com/<点号文件名>
-# 3) Vercel 静态分发（updater 主端点，与 dev 在线状态无关）：
-VERCEL_TOKEN=$(ssh dev 'grep "^PPROXY_VERCEL_TOKEN=" ~/pproxy/.pproxy.env' | cut -d= -f2) \
-  scripts/publish-desktop-dist.sh \
-  desktop/src-tauri/target/release/bundle/nsis latest.json
-# 4) 过渡期回退端点（客户端 <0.3.18 只认 access.example.com/dsk/）：
-ssh dev 'cd ~/pproxy && scripts/sync-desktop-release.sh desktop-vX.Y.Z'
-# 5) 验证：curl -s https://dl.example.com/latest.json | grep version
+# 1) 推送 desktop-vX.Y.Z tag 触发 .github/workflows/desktop-release.yml
+#    - preflight：校验三处版本一致、前端 check/test/build、UI 标记以及签名/MinIO 密钥
+#    - 构建并上传 NSIS 安装包、.sig、latest.json 至 GitHub Release（备选源）
+#    - 自动同步安装包、.sig 与改写好镜像 URL 的 latest.json 至 MinIO 桶 pony-proxy（主源）
+# 2) 发版后验证主备双通道一致：
+bash scripts/check-update-feed.sh X.Y.Z
 ```
 
-> **分发拓扑（2026-08-30 起，2026-09 存储治理与防爆升级）**：
-> 1. **主分发**：支持 **Cloudflare R2 / S3 对象存储**（零出网费，永久保留历史版本且无空间爆炸上限）与 **Vercel 静态托管**（双轨自适应）。走 Vercel 时发布脚本自动聚合最近 3 个历史版本，彻底解决“快照覆盖导致老版本 404”；
-> 2. **备端点**：`access.example.com/dsk/`（dev 主机数据面），`sync-desktop-release.sh` 内置轮转淘汰策略（默认只保留最近 3 个版本安装包与签名，旧版本自动淘汰，杜绝磁盘撑爆 `No space left on device`）；
-> 3. **对象存储直传配置**：设置 `R2_BUCKET`（或 `S3_BUCKET`）及 `R2_ENDPOINT`，发布脚本优先直传桶内；未配置时无缝回退 Vercel。
-> DNS：dl → cname.vercel.com（或 R2 custom domain）；命名约定：分发文件名统一点号
-> （Pony.Proxy_X.Y.Z_x64-setup.exe），tauri 产物空格由发布脚本归一。
+> **分发拓扑（MinIO 主选 + GitHub 备选）**：
+> 1. **主分发（国内直连）**：`https://s3.ponyjob.top/pony-proxy/`（K8s `default/minio-s3-public` Ingress 暴露 MinIO 桶 `pony-proxy`，匿名只读 `s3:GetObject`；`latest.json` 设 `max-age=0, must-revalidate`，安装包与 `.sig` 设 `immutable`）。
+> 2. **备选兜底**：`https://github.com/lanhui100/pproxy/releases/latest/download/latest.json`。
+> 3. 命名约定：分发文件名统一点号（`Pony.Proxy_X.Y.Z_x64-setup.exe`）。
 
 ### 更新 CF Worker（gate / edge，优雅不下线 SOP）
 

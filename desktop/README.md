@@ -73,10 +73,9 @@ pnpm --prefix desktop tauri build     # NSIS 安装包（Windows）
 - **发布**：`.github/workflows/desktop-release.yml` 仅由 `desktop-v*` tag 触发（`workflow_dispatch`
   为丢事件兜底），在 `windows-latest` 出 NSIS 安装包并挂 GitHub Release；`createUpdaterArtifacts: true`
   同时产出 `latest.json`。**构建未签名**——SmartScreen 首次提示属预期行为。
-- **分发**：`scripts/publish-desktop-dist.sh` 把产物与 `latest.json` 推到
-  `PPROXY_DESKTOP_DIST_DIR`（缺省 `/opt/pony-desktop-releases`），更新端点见 `tauri.conf.json`
-  的 `plugins.updater.endpoints`（含 `dl.example.com` / `access.example.com` 占位，真实域名按
-  `README.md` 部署清单替换）。
+- **分发**：`desktop-release.yml` 发布时将安装包、`.sig` 与 `latest.json` 同步到 MinIO 公共桶
+  `https://s3.ponyjob.top/pony-proxy/`，并以 GitHub Releases 作为备选兜底；更新端点见
+  `tauri.conf.json` 的 `plugins.updater.endpoints`。
 - 前端**不直连网络**：CSP 为 `connect-src 'none'`，所有后端交互经 Tauri 命令走 Rust 侧。
 
 ## 限制（明确不支持）

@@ -41,25 +41,15 @@ pub fn collect_bypass_hosts() -> BTreeSet<String> {
             }
         }
     }
-    // 2. updater.endpoints (tauri.conf.json 静态值，仅包含私有分发域名)
-    for ep in [
-        "https://dl.example.com/latest.json",
-        "https://access.example.com/dsk/latest.json",
-        "http://100.95.193.103:9000/pproxy-releases/dsk/latest.json",
-    ] {
+    // 2. updater 主镜像端点（国内直连 MinIO S3，不得含 github.com 以免备选源走直连超时）
+    for ep in ["https://s3.ponyjob.top/pony-proxy/latest.json"] {
         if let Ok(p) = url::Url::parse(ep) {
             if let Some(h) = p.host_str() {
                 set.insert(h.to_ascii_lowercase());
             }
         }
-        // also try to read live tauri.conf if exists? fallback static above is enough
     }
-    // 3. fallback if empty
-    if set.is_empty() {
-        set.insert("access.example.com".to_string());
-    }
-    // 4. 核心服务端域名强保直连（防止 PAC 全局模式下绕行海外代理导致延迟与断联）
-    // 注意：不应包含 ponygo.fun，因为 updater 端点 access.ponygo.fun 在纯公网下走海外隧道代理下载更加可靠防阻断
+    // 3. 核心服务端域名强保直连（防止 PAC/全局模式下绕行海外代理导致延迟与断联）
     set.insert("ponyjob.top".to_string());
     set.insert("searchxai.cn".to_string());
     set
@@ -244,6 +234,8 @@ mod tests {
     #[test]
     fn collect_bypass_contains_updater_host() {
         let set = collect_bypass_hosts();
-        assert!(set.contains("access.example.com"), "updater host should be in bypass");
+        assert!(set.contains("s3.ponyjob.top"), "MinIO updater host should be in bypass");
+        assert!(set.contains("ponyjob.top"), "core domain should be in bypass");
+        assert!(!set.contains("github.com"), "GitHub fallback must stay out of bypass");
     }
 }
