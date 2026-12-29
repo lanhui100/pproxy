@@ -82,7 +82,9 @@ describe('UI/UX Specification Checks', () => {
 
     // 1. 去除侧边栏，未配置时全屏居中展示
     expect(appContent).toContain('v-if="isConfigured"')
-    expect(appContent).toContain(":class=\"isConfigured ? 'p-6 lg:p-8' : 'p-0 flex items-center justify-center'\"")
+    expect(appContent).toContain('<ScrollArea')
+    expect(appContent).toContain('px-6 py-4 lg:px-8 lg:py-5')
+    expect(appContent).toContain('flex flex-col justify-center')
 
     // 2. 极净化去除项
     expect(dashContent).not.toContain('快速接入')
