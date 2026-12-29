@@ -10,8 +10,8 @@ use crate::EXIT_OK;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_REPO: &str = "lanhui100/pproxy";
-pub const DEFAULT_GATEWAY_DIST: &str = "https://access.example.com/dsk";
-pub const DEFAULT_FALLBACK_DIST: &str = "https://dl.example.com";
+pub const DEFAULT_GATEWAY_DIST: &str = "https://s3.ponyjob.top/pony-proxy";
+pub const DEFAULT_FALLBACK_DIST: &str = "https://access.example.com/dsk";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GitHubReleaseAsset {

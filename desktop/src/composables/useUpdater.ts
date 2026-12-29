@@ -2,14 +2,15 @@
 // 模块级单例状态：App 侧栏角标与 Settings 卡片共享同一份检测结果。
 // 浏览器/dev 环境无 updater——全部方法 no-op 守卫。
 //
-// 系统通道（2026-08）：代理加速引擎运行时，检查/下载统一走本地代理
-// 127.0.0.1:18900——GitHub 下载域经引擎隧道出网，保证国内稳定拉包；
-// 引擎未开启则直连（与系统网络一致）。
+// 更新源顺序（tauri.conf.json）：主选国内直连 MinIO S3（s3.ponyjob.top），
+// 备选 GitHub Releases。引擎运行时，s3.ponyjob.top 命中本地引擎 bypass 直连，
+// GitHub 备选走隧道出网；若本地代理异常则自动回落直连重试一次。
 import { ref } from 'vue'
 
 import { isTauri } from '@/lib/config'
 
 const ENGINE_PROXY = 'http://127.0.0.1:18900'
+const CHECK_TIMEOUT_MS = 15_000
 
 export const currentVersion = ref('0.3.38')
 export const checking = ref(false)
@@ -51,15 +52,14 @@ export async function checkForUpdate(): Promise<void> {
   try {
     const { check } = await import('@tauri-apps/plugin-updater')
     const proxy = await engineProxy()
-    // 优先尝试使用 proxy（如果引擎运行中），若请求失败或报错，自动 fallback 到直连检查，
-    // 避免因本地代理端口或本地路由异常导致更新检查中断
+    // 优先经本地引擎检查（主源 s3.ponyjob.top 走 bypass 直连，备选 GitHub 走隧道），
+    // 若代理路径失败则回落直连重试一次；单次请求带超时防悬挂。
     let u = null
     try {
-      u = await check(proxy ? { proxy } : undefined)
+      u = await check(proxy ? { proxy, timeout: CHECK_TIMEOUT_MS } : { timeout: CHECK_TIMEOUT_MS })
     } catch (firstErr) {
       if (proxy) {
-        // Fallback 到直连无 proxy 重试一次
-        u = await check(undefined)
+        u = await check({ timeout: CHECK_TIMEOUT_MS })
       } else {
         throw firstErr
       }
@@ -92,10 +92,10 @@ export async function downloadAndInstall(): Promise<void> {
     const proxy = await engineProxy()
     let u = null
     try {
-      u = await check(proxy ? { proxy } : undefined)
+      u = await check(proxy ? { proxy, timeout: CHECK_TIMEOUT_MS } : { timeout: CHECK_TIMEOUT_MS })
     } catch (firstErr) {
       if (proxy) {
-        u = await check(undefined)
+        u = await check({ timeout: CHECK_TIMEOUT_MS })
       } else {
         throw firstErr
       }

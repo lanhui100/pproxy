@@ -947,5 +947,5 @@ keyring 3.6.3 一律按 **UTF-16** 解码凭据 blob（其 `set_password` 亦按
 
 **发版门禁（2026-10-02 起生效）**：
 - `scripts/release-gate.sh`：发版前自检——① 版本三处一致（`desktop/package.json` / `desktop/src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml`，漏 bump 即拦）；② `pnpm check` + `pnpm test` + `pnpm build`；③ 产物 UI 字符串门禁（`近 7 日用量`/`近 24 小时用量`/`实时网速`/`今日请求` 必须出现在构建产物中）。
-- `scripts/check-update-feed.sh [--github-only] [版本]`：校验更新 feed 通道（GitHub `releases/latest` 必达；`access.ponygo.fun` 常规模式必达，`--github-only` 时跳过——该域由网关主机手动 sync-desktop-release.sh 更新，发布时刻可滞后）。
-- 接线：`desktop-release.yml` 发版前跑 `release-gate.sh`、发版后跑 `check-update-feed.sh --github-only`；`cli-release.yml` 在 general/CLI 发布时自动复制最新 desktop 的 `latest.json` 进该 release 并校验 GitHub latest 通道——封死"CLI 发布抢占 GitHub latest 导致桌面端检查更新 404"一类事故（详见 `.agents/notes/implemented/bug-fix/2026-10-02-github-latest-feed-shadowed-by-cli-release.md`）。
+- `scripts/check-update-feed.sh [--github-only] [版本]`：校验更新 feed 双通道（常规模式硬校验 MinIO 主源 `https://s3.ponyjob.top/pony-proxy/latest.json` 与 GitHub 备选 `releases/latest` 均达且产物 URL 可达；`--github-only` 供 `cli-release.yml` 仅校验 GitHub 通道）。
+- 接线：`desktop-release.yml` 发版前跑 `release-gate.sh` 并校验签名/MinIO 密钥、发版后同步 MinIO 并跑 `check-update-feed.sh "$VER"` 双通道硬门禁；`cli-release.yml` 在 general/CLI 发布时自动复制最新 desktop 的 `latest.json` 进该 release 并校验 GitHub latest 通道（详见 `.agents/notes/implemented/bug-fix/2026-12-29-updater-minio-primary-github-fallback.md` 与 `.agents/notes/implemented/bug-fix/2026-10-02-github-latest-feed-shadowed-by-cli-release.md`）。

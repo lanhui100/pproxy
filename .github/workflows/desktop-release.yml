@@ -43,33 +43,39 @@ jobs:
 
       - name: Preflight release gate (version parity + tests + bundle UI markers)
         shell: bash
-        # 拦三类回归：版本三处不一致（漏 bump）、前端类型/单测/构建失败、Dashboard
-        # 图例等关键 UI 文本缺失于产物（由 scripts/release-gate.sh 机械校验）
+        # 拦四类回归：版本三处不一致（漏 bump）、前端类型/单测/构建失败、Dashboard
+        # 图例等关键 UI 文本缺失于产物、以及发布签名与 MinIO 镜像密钥缺失
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          MINIO_S3_ACCESS_KEY: ${{ secrets.MINIO_S3_ACCESS_KEY }}
+          MINIO_S3_SECRET_KEY: ${{ secrets.MINIO_S3_SECRET_KEY }}
         run: |
+          set -euo pipefail
+          [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || { echo "::error::TAURI_SIGNING_PRIVATE_KEY is required for signed auto-updates"; exit 1; }
+          [ -n "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ] || { echo "::error::TAURI_SIGNING_PRIVATE_KEY_PASSWORD is required for signed auto-updates"; exit 1; }
+          [ -n "$MINIO_S3_ACCESS_KEY" ] || { echo "::error::MINIO_S3_ACCESS_KEY is required to mirror updates to MinIO"; exit 1; }
+          [ -n "$MINIO_S3_SECRET_KEY" ] || { echo "::error::MINIO_S3_SECRET_KEY is required to mirror updates to MinIO"; exit 1; }
           VER="${GITHUB_REF_NAME#desktop-}"
           VER="${VER#v}"
           bash scripts/release-gate.sh "$VER"
 
       - name: Prepare updater endpoints fragment (build-time injection)
         shell: bash
-        # tracked tauri.conf.json 保持开源中立占位；发版时经 UPDATER_ENDPOINTS secret 注入真实
-        # 分发地址（逗号分隔）。强制包含 GitHub 官方 Releases 兜底，防止自建域名故障时更新链断裂。
+        # 分发主通道 = 国内直连 MinIO S3（s3.ponyjob.top/pony-proxy），备选 = GitHub Releases；
+        # 若显式配置了 UPDATER_ENDPOINTS（逗号分隔），按其顺序注入并确保 GitHub 备选保留在末尾。
         env:
           UPDATER_ENDPOINTS: ${{ secrets.UPDATER_ENDPOINTS }}
         run: |
           node -e '
             const fs = require("fs");
+            const defaultMinio = "https://s3.ponyjob.top/pony-proxy/latest.json";
             const defaultGh = "https://github.com/lanhui100/pproxy/releases/latest/download/latest.json";
             const src = (process.env.UPDATER_ENDPOINTS || "")
               .split(",").map(s => s.trim()).filter(Boolean);
-            const def = [
-              defaultGh,
-              "https://dl.ponygo.fun/latest.json",
-              "https://access.ponygo.fun/dsk/latest.json",
-              "http://100.95.193.103:9000/pproxy-releases/dsk/latest.json",
-            ];
-            // 确保官方 GitHub 端点始终保留在列表首位作为可靠兜底
-            const endpoints = Array.from(new Set([defaultGh, ...(src.length ? src : def)]));
+            const endpoints = src.length
+              ? Array.from(new Set([...src, defaultGh]))
+              : [defaultMinio, defaultGh];
             fs.writeFileSync(
               "desktop/src-tauri/tauri.updater.json",
               JSON.stringify({ plugins: { updater: { endpoints } } })
@@ -112,22 +118,84 @@ jobs:
           projectPath: desktop
           args: --config src-tauri/tauri.updater.json
 
-      - name: Deploy static distribution to Cloudflare R2 / Vercel
-        if: env.R2_TOKEN != '' || env.VERCEL_TOKEN != ''
-        continue-on-error: true
+      - name: Mirror release assets and manifest to MinIO
         shell: bash
+        # 主更新源 = MinIO（s3.ponyjob.top/pony-proxy）；此步硬门禁，失败即阻断发布验收。
+        # 使用 classic s3transfer + 低并发 + 重试，规避跨境 CRT 吞吐中断（与 pony-speak 同口径）。
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-          R2_TOKEN: ${{ secrets.R2_TOKEN }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET || 'pony-desktop-releases' }}
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID || '56c6fc45269c95f78a41d6a1efb9d0e7' }}
-          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-          # 分发基础地址（优先 R2 绑定的自定义域 dl.ponygo.fun）
-          PPROXY_DIST_BASE: ${{ secrets.PPROXY_DIST_BASE || 'https://dl.ponygo.fun' }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.MINIO_S3_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MINIO_S3_SECRET_KEY }}
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          MIRROR_ENDPOINT: https://s3.ponyjob.top
+          MIRROR_BUCKET: pony-proxy
+          MIRROR_URL_PREFIX: https://s3.ponyjob.top/pony-proxy/
         run: |
-          mkdir -p dist-assets
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#desktop-}"
+          VER="${VER#v}"
+          rm -rf dist-assets && mkdir -p dist-assets
           gh release download "${{ github.ref_name }}" --dir dist-assets
-          scripts/publish-desktop-dist.sh dist-assets dist-assets/latest.json
+          cd dist-assets
+          ASSETS=$(node -e '
+            const fs = require("fs");
+            const base = process.argv[1];
+            const m = JSON.parse(fs.readFileSync("latest.json", "utf8"));
+            const names = new Set();
+            for (const plat of Object.values(m.platforms ?? {})) {
+              if (plat.url) {
+                const fname = plat.url.split("/").pop();
+                names.add(fname);
+                plat.url = base + fname;
+              }
+            }
+            fs.writeFileSync("latest.json", JSON.stringify(m, null, 2));
+            for (const n of names) console.log(n);
+          ' "$MIRROR_URL_PREFIX")
+          cat > aws-config <<'EOF'
+          [default]
+          retry_mode = standard
+          max_attempts = 5
+          s3 =
+            preferred_transfer_client = classic
+            max_concurrent_requests = 2
+            multipart_chunksize = 5MB
+          EOF
+          export AWS_CONFIG_FILE="./aws-config"
+          upload() {
+            local src="$1" key="$2" ctype="$3" cache="$4"
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if aws --endpoint-url "$MIRROR_ENDPOINT" \
+                --cli-connect-timeout 30 --cli-read-timeout 300 \
+                s3 cp "$src" "s3://${MIRROR_BUCKET}/${key}" \
+                --only-show-errors --content-type "$ctype" --cache-control "$cache"; then
+                return 0
+              fi
+              echo "::warning::upload of ${key} failed on attempt ${attempt}/5; retrying..."
+              sleep $((attempt * 5))
+            done
+            echo "::error::failed to upload ${key} to MinIO after 5 attempts"
+            return 1
+          }
+          while IFS= read -r fname; do
+            fname="${fname%$'\r'}"
+            [ -n "$fname" ] || continue
+            upload "$fname" "$fname" application/octet-stream "public, max-age=31536000, immutable"
+            if [ -f "${fname}.sig" ]; then
+              upload "${fname}.sig" "${fname}.sig" application/octet-stream "public, max-age=31536000, immutable"
+            fi
+          done <<< "$ASSETS"
+          upload "latest.json" "latest.json" application/json "public, max-age=0, must-revalidate"
+          curl -fsS --retry 5 --retry-delay 3 "${MIRROR_URL_PREFIX}latest.json" -o mirror-latest.json
+          MIRROR_VER=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("mirror-latest.json", "utf8")).version || "")')
+          if [ "$MIRROR_VER" != "$VER" ]; then
+            echo "::error::mirror latest.json version mismatch: got '${MIRROR_VER}', expected '${VER}'"
+            exit 1
+          fi
+          echo "mirror synced: ${MIRROR_URL_PREFIX}latest.json (${VER})"
 
       - name: Sync desktop assets to general release tag (e.g. vX.Y.Z)
         shell: bash
@@ -150,11 +218,10 @@ jobs:
             done
           fi
 
-      - name: Post-release feed gate (GitHub latest channel must serve this version)
+      - name: Post-release feed gate (MinIO primary + GitHub fallback must both serve this version)
         shell: bash
-        # 防 "releases/latest 被抢占/feed 缺失" 复发：发版后立即校验 GitHub latest 更新通道
-        # 与本次版本一致（access.ponygo.fun 由网关主机手动 sync，发布时刻可滞后，故只查 GitHub）
+        # 防主备漂移与 GitHub releases/latest 抢占：发版后立即校验 MinIO 主源与 GitHub 备选均与本次版本一致
         run: |
           VER="${GITHUB_REF_NAME#desktop-}"
           VER="${VER#v}"
-          bash scripts/check-update-feed.sh --github-only "$VER"
+          bash scripts/check-update-feed.sh "$VER"

@@ -82,10 +82,10 @@ for m in "${MARKERS[@]}"; do
 done
 pass "产物 UI 字符串门禁（${#MARKERS[@]} 项）"
 
-# ---- 4) （可选，发版后）更新 feed 双通道：GitHub latest + access.ponygo.fun 必须返回期望版本 ----
+# ---- 4) （可选，发版后）更新 feed 双通道：MinIO 主源 + GitHub 备选必须返回期望版本 ----
 if (( FEED )); then
   echo "→ check-update-feed.sh $EXPECTED"
-  bash scripts/check-update-feed.sh "$EXPECTED" || fail "更新 feed 未对齐期望版本 $EXPECTED（GitHub latest 可能被 CLI 发布抢占，参见 .agents/notes/implemented/bug-fix/2026-10-02-github-latest-feed-shadowed-by-cli-release.md）"
+  bash scripts/check-update-feed.sh "$EXPECTED" || fail "更新 feed 未对齐期望版本 $EXPECTED（检查 MinIO 主源 s3.ponyjob.top/pony-proxy 与 GitHub latest 备选）"
   pass "更新 feed 双通道"
 fi
 

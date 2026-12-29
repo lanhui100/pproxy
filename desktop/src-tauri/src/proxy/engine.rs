@@ -165,6 +165,16 @@ enum Route {
     Direct,
 }
 
+/// 域名后缀匹配 bypass（与 PAC 中 `h === b || strEndsWith(h, '.' + b)` 保持同一契约）。
+fn matches_bypass(norm: &str, bypass_set: &std::collections::BTreeSet<String>) -> bool {
+    bypass_set.iter().any(|b| {
+        norm == b
+            || norm
+                .strip_suffix(b.as_str())
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
 /// 分流判定（纯函数）：根据工作模式（白名单/全局）决定路由。
 /// 严禁在隧道未配置时静默回落 Direct（R4 契约）；本地地址与 Bypass 管理面强制 Direct。
 fn decide(host: &str, whitelist_snapshot: &[String], mode: pac::ProxyMode) -> Route {
@@ -177,7 +187,7 @@ fn decide(host: &str, whitelist_snapshot: &[String], mode: pac::ProxyMode) -> Ro
         || norm.ends_with(".ts.net")
         || norm.ends_with(".local")
         || norm.ends_with(".internal")
-        || bypass_set.contains(&norm)
+        || matches_bypass(&norm, &bypass_set)
     {
         return Route::Direct;
     }
@@ -918,6 +928,21 @@ mod tests {
         // 本地回环与 Bypass 目标仍必须走 Direct 防自锁
         assert_eq!(decide("localhost", &snap, pac::ProxyMode::Global), Route::Direct);
         assert_eq!(decide("127.0.0.1", &snap, pac::ProxyMode::Global), Route::Direct);
+    }
+
+    #[test]
+    fn decide_bypasses_updater_mirror_in_both_modes_and_tunnels_github() {
+        let cfg = cfg_with_whitelist(vec![], Some("wss://gate/ws".into()));
+        let snap = cfg.whitelist.borrow().clone();
+        // 国内 MinIO 主更新源在白名单与全局模式下均必须直连，不绕海外隧道
+        assert_eq!(decide("s3.ponyjob.top", &snap, pac::ProxyMode::Whitelist), Route::Direct);
+        assert_eq!(decide("s3.ponyjob.top", &snap, pac::ProxyMode::Global), Route::Direct);
+        // bypass 按子域后缀匹配，且严格校验点边界防假阳性
+        assert_eq!(decide("sub.ponyjob.top", &snap, pac::ProxyMode::Global), Route::Direct);
+        assert_eq!(decide("evilponyjob.top", &snap, pac::ProxyMode::Global), Route::Tunnel);
+        // GitHub 备选源在引擎运行时走隧道（白名单内置 BUILTIN_GFW_DOMAINS 含 github.com）
+        assert_eq!(decide("github.com", &snap, pac::ProxyMode::Whitelist), Route::Tunnel);
+        assert_eq!(decide("github.com", &snap, pac::ProxyMode::Global), Route::Tunnel);
     }
 
     #[test]
