@@ -152,13 +152,16 @@ export function calculateSmoothedSpeed(
   }
 }
 
+/** 测速波形与采样滑动窗口默认槽位数（保持采集与渲染严格对齐） */
+export const SPEED_WAVEFORM_SLOTS = 24
+
 /**
  * 追加最新测速采样，保持滑动窗口最大容量
  */
 export function appendSpeedSample(
   history: SpeedSample[] = [],
   sample: SpeedSample,
-  maxSlots = 20,
+  maxSlots = SPEED_WAVEFORM_SLOTS,
 ): SpeedSample[] {
   const next = [...history, sample]
   if (next.length > maxSlots) {
@@ -177,7 +180,7 @@ export function generateSpeedWaveform(
   history: SpeedSample[] = [],
   width = 96,
   height = 18,
-  maxSlots = 20,
+  maxSlots = SPEED_WAVEFORM_SLOTS,
   topPad = 2,
   bottomPad = 1,
 ): SpeedWaveform {

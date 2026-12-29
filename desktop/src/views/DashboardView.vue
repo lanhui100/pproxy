@@ -26,6 +26,7 @@ import {
   calculateSmoothedSpeed,
   formatSpeedParts,
   generateSpeedWaveform,
+  SPEED_WAVEFORM_SLOTS,
   type SpeedSample,
 } from '@/lib/speedTracker'
 import { buildMergedUsageChart, formatBytes, localDateKey, localHourKey, quotaBarWidth } from '@/lib/usageChart'
@@ -324,7 +325,7 @@ const speedHistory = ref<SpeedSample[]>([])
 const prevTotals = ref<{ up: number; down: number; ts: number } | null>(null)
 
 const speedChart = computed(() => {
-  return generateSpeedWaveform(speedHistory.value, 320, 72, 24, 6, 16)
+  return generateSpeedWaveform(speedHistory.value, 320, 72, SPEED_WAVEFORM_SLOTS, 6, 16)
 })
 
 const speedDownParts = computed(() => formatSpeedParts(currentSpeed.value.down))
@@ -384,10 +385,10 @@ async function refreshTraffic(): Promise<void> {
 
     if (isRunning.value) {
       currentSpeed.value = { down: mockDownDelta, up: mockUpDelta }
-      speedHistory.value = appendSpeedSample(speedHistory.value, { down: mockDownDelta, up: mockUpDelta, ts: now })
+      speedHistory.value = appendSpeedSample(speedHistory.value, { down: mockDownDelta, up: mockUpDelta, ts: now }, SPEED_WAVEFORM_SLOTS)
     } else {
       currentSpeed.value = { down: 0, up: 0 }
-      speedHistory.value = appendSpeedSample(speedHistory.value, { down: 0, up: 0, ts: now })
+      speedHistory.value = appendSpeedSample(speedHistory.value, { down: 0, up: 0, ts: now }, SPEED_WAVEFORM_SLOTS)
     }
     return
   }
@@ -414,10 +415,10 @@ async function refreshTraffic(): Promise<void> {
         currentSpeed.value,
       )
       currentSpeed.value = sp
-      speedHistory.value = appendSpeedSample(speedHistory.value, { down: sp.down, up: sp.up, ts: now })
+      speedHistory.value = appendSpeedSample(speedHistory.value, { down: sp.down, up: sp.up, ts: now }, SPEED_WAVEFORM_SLOTS)
     } else {
       currentSpeed.value = { down: 0, up: 0 }
-      speedHistory.value = appendSpeedSample(speedHistory.value, { down: 0, up: 0, ts: now })
+      speedHistory.value = appendSpeedSample(speedHistory.value, { down: 0, up: 0, ts: now }, SPEED_WAVEFORM_SLOTS)
     }
     prevTotals.value = { up: totalUp, down: totalDown, ts: now }
   } catch (e) {
