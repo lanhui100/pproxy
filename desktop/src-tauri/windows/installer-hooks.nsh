@@ -38,6 +38,9 @@
   ; 取消勾选，又会在更新模式下与 /R 路径双重启动（且本次拉起丢 /ARGS）。
   ; 注意：函数在模板末尾定义，NSIS 允许前向引用（模板自身第 701 行即前向调用）。
   Call CreateOrUpdateDesktopShortcut
+
+  ; 通知 Windows Shell 刷新图标缓存（SHCNE_ASSOCCHANGED），避免覆盖升级后桌面快捷方式仍显示旧图标
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
