@@ -53,7 +53,6 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || { echo "::error::TAURI_SIGNING_PRIVATE_KEY is required for signed auto-updates"; exit 1; }
-          [ -n "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ] || { echo "::error::TAURI_SIGNING_PRIVATE_KEY_PASSWORD is required for signed auto-updates"; exit 1; }
           [ -n "$MINIO_S3_ACCESS_KEY" ] || { echo "::error::MINIO_S3_ACCESS_KEY is required to mirror updates to MinIO"; exit 1; }
           [ -n "$MINIO_S3_SECRET_KEY" ] || { echo "::error::MINIO_S3_SECRET_KEY is required to mirror updates to MinIO"; exit 1; }
           VER="${GITHUB_REF_NAME#desktop-}"
