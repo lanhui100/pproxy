@@ -1,0 +1,59 @@
+name: PR Cache Cleanup
+
+on:
+  pull_request:
+    types:
+      - closed
+
+permissions:
+  actions: write
+
+concurrency:
+  group: pr-cache-cleanup-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup-pr-caches:
+    name: Cleanup closed PR caches
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Delete GitHub Actions caches for closed PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PR_REF="refs/pull/${PR_NUMBER}/merge"
+          echo "Cleaning GitHub Actions caches for ${PR_REF} in ${GITHUB_REPOSITORY}..."
+
+          CACHE_IDS_RAW=$(
+            gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/actions/caches?ref=${PR_REF}&per_page=100" \
+              --jq '.actions_caches[].id'
+          )
+
+          if [ -z "${CACHE_IDS_RAW}" ]; then
+            echo "No caches found for ${PR_REF}."
+            exit 0
+          fi
+
+          mapfile -t CACHE_IDS <<< "${CACHE_IDS_RAW}"
+          echo "Found ${#CACHE_IDS[@]} cache(s) for ${PR_REF}."
+
+          DELETED=0
+          FAILED=0
+          for CACHE_ID in "${CACHE_IDS[@]}"; do
+            [ -n "${CACHE_ID}" ] || continue
+            if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/${CACHE_ID}" >/dev/null 2>&1; then
+              DELETED=$((DELETED + 1))
+            else
+              echo "::warning::Failed to delete cache ID ${CACHE_ID} (may already be expired/deleted)"
+              FAILED=$((FAILED + 1))
+            fi
+          done
+
+          echo "Cache cleanup summary for ${PR_REF}: deleted=${DELETED}, failed=${FAILED}."
